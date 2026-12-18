@@ -7,11 +7,19 @@ use nostr_sdk::prelude::*;
 use crate::list::List;
 use crate::network::Network;
 
-pub const ACTIONS: [&str; 4] = ["comments", "replies", "reactions", "zaps"];
+pub const ACTIONS: [&str; 5] = ["comments", "replies", "reactions", "zaps", "confirmations"];
+pub const ACTORS: [&str; 5] = [
+    "commenters",
+    "repliers",
+    "reactors",
+    "zappers",
+    "confirmers",
+];
 pub const COMMENT: usize = 0;
 pub const REPLY: usize = 1;
 pub const REACTION: usize = 2;
 pub const ZAP: usize = 3;
+pub const CONFIRMATION: usize = 4;
 
 /// Tag names that carry a work's address and its event id: NIP-22 roots, then direct references.
 const ROOT: [&str; 2] = ["A", "E"];
@@ -62,7 +70,7 @@ impl Author {
 }
 
 pub struct Index {
-    kind: Kind,
+    pub list: List,
     /// Only the stored version of each work: a reference to an older version by id is lost.
     ids: HashMap<EventId, Coordinate>,
     pub authors: BTreeMap<PublicKey, Author>,
@@ -79,7 +87,10 @@ impl Index {
             indexes.push(Self::load(db, list).await?);
         }
 
-        let network = Network::new(indexes.iter().flat_map(|index| {
+        // A report costs nothing and anyone can repeat it, so reports tie no one into the
+        // network: the key that confirms one has to be part of it already.
+        let earned = indexes.iter().filter(|index| index.list != List::Reporters);
+        let network = Network::new(earned.flat_map(|index| {
             index
                 .authors
                 .iter()
@@ -99,19 +110,23 @@ impl Index {
         let indexes = Self::all(db).await?;
         Ok(indexes
             .into_iter()
-            .find(|index| index.kind == list.kind())
+            .find(|index| index.list == list)
             .expect("every list has an index"))
     }
 
     /// Every other key's engagement, before any of it is set aside.
     async fn load(db: &NostrLmdb, list: List) -> Result<Self> {
-        let kind = list.kind();
         let mut index = Self {
-            kind,
+            list,
             ids: HashMap::new(),
             authors: BTreeMap::new(),
             events: [0; ACTIONS.len()],
         };
+        if list == List::Reporters {
+            index.load_reports(db).await?;
+            return Ok(index);
+        }
+        let kind = list.kind();
 
         for work in db.query(Filter::new().kind(kind)).await? {
             let Some(identifier) = work.tags.identifier() else {
@@ -139,7 +154,7 @@ impl Index {
         let replies = db.query(Filter::new().kind(Kind::TextNote)).await?;
         let reactions = db.query(Filter::new().kind(Kind::Reaction)).await?;
         let zaps = db.query(Filter::new().kind(Kind::ZapReceipt)).await?;
-        index.events = [
+        let pointing = [
             (&comments, ROOT),
             (&replies, DIRECT),
             (&reactions, DIRECT),
@@ -151,6 +166,7 @@ impl Index {
                 .filter(|event| !index.targets(event, tags).is_empty())
                 .count()
         });
+        index.events[..pointing.len()].copy_from_slice(&pointing);
 
         for comment in &comments {
             index.record(COMMENT, comment, ROOT, comment.id);
@@ -171,6 +187,60 @@ impl Index {
         }
 
         Ok(index)
+    }
+
+    /// NIP-56. A reporter's works are its reports, one per key it reported, and the
+    /// engagement with a report is every other key's report on that same key.
+    async fn load_reports(&mut self, db: &NostrLmdb) -> Result<()> {
+        let mut reported: BTreeMap<PublicKey, BTreeMap<PublicKey, Event>> = BTreeMap::new();
+        for report in db.query(Filter::new().kind(Kind::Reporting)).await? {
+            for tag in report.tags.iter().filter(|tag| tag.kind() == "p") {
+                let Some(key) = tag.content().and_then(|key| PublicKey::from_hex(key).ok()) else {
+                    continue;
+                };
+                if key == report.pubkey {
+                    continue;
+                }
+                let first = reported.entry(key).or_default().entry(report.pubkey);
+                first
+                    .and_modify(|first| {
+                        if (report.created_at, report.id) < (first.created_at, first.id) {
+                            *first = report.clone();
+                        }
+                    })
+                    .or_insert_with(|| report.clone());
+            }
+        }
+
+        for (key, reports) in &reported {
+            let npub = key.to_bech32()?;
+            self.events[CONFIRMATION] += if reports.len() > 1 { reports.len() } else { 0 };
+            for (reporter, report) in reports {
+                // Reports have no address: this one only tells a reporter's works apart.
+                let work = Coordinate::new(Kind::Reporting, *reporter).identifier(key.to_hex());
+                let author = self.authors.entry(*reporter).or_default();
+                author.works.insert(
+                    work.clone(),
+                    Work {
+                        id: report.id,
+                        title: Some(format!("{}: {}...", reason(report), &npub[..12])),
+                        created_at: report.created_at,
+                    },
+                );
+                let confirmations = reports.iter().filter(|(other, _)| *other != reporter);
+                author
+                    .engagement
+                    .extend(confirmations.map(|(other, confirmation)| Engagement {
+                        action: CONFIRMATION,
+                        engager: *other,
+                        work: work.clone(),
+                        proof: confirmation.id,
+                        text: String::new(),
+                        created_at: confirmation.created_at,
+                    }));
+            }
+        }
+        Ok(())
     }
 
     pub fn work_count(&self) -> usize {
@@ -241,9 +311,20 @@ impl Index {
                     None
                 }
             })
-            .filter(|target| target.kind == self.kind)
+            .filter(|target| target.kind == self.list.kind())
             .collect()
     }
+}
+
+/// The report type, which NIP-56 puts third in the tag of what is reported.
+fn reason(report: &Event) -> &str {
+    report
+        .tags
+        .iter()
+        .filter(|tag| ["p", "e", "x"].contains(&tag.kind()))
+        .filter_map(|tag| tag.as_slice().get(2))
+        .find(|reason| !reason.is_empty())
+        .map_or("report", String::as_str)
 }
 
 /// The zap request inside a receipt: the only part of a zap its sender signs.
@@ -259,6 +340,27 @@ fn zap_request(receipt: &Event) -> Option<Event> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn theme(creator: &Keys) -> Result<Event> {
+        let theme = EventBuilder::new(List::Themes.kind(), "").tag(Tag::identifier("dusk"));
+        Ok(theme.finalize(creator)?)
+    }
+
+    fn like(fan: &Keys, theme: &Event) -> Result<Event> {
+        let reaction = EventBuilder::new(Kind::Reaction, "+").tag(Tag::event(theme.id));
+        Ok(reaction.finalize(fan)?)
+    }
+
+    fn report(reporter: &Keys, reported: &Keys) -> Result<Event> {
+        let reported = Tag::parse(["p", &reported.public_key().to_hex(), "spam"])?;
+        Ok(EventBuilder::new(Kind::Reporting, "")
+            .tag(reported)
+            .finalize(reporter)?)
+    }
+
+    fn keys(entries: Vec<(&PublicKey, &Author)>) -> BTreeSet<PublicKey> {
+        entries.into_iter().map(|(key, _)| *key).collect()
+    }
 
     #[tokio::test]
     async fn credits_a_reaction_that_names_the_work_by_event_id_only() -> Result<()> {
@@ -297,17 +399,6 @@ mod tests {
         let path =
             std::env::temp_dir().join(format!("agate-test-{}", Keys::generate().public_key()));
         let db = NostrLmdb::open(&path).await?;
-        let theme = |creator: &Keys| {
-            EventBuilder::new(List::Themes.kind(), "")
-                .tag(Tag::identifier("dusk"))
-                .finalize(creator)
-        };
-        let like = |fan: &Keys, theme: &Event| {
-            EventBuilder::new(Kind::Reaction, "+")
-                .tag(Tag::event(theme.id))
-                .finalize(fan)
-        };
-
         let [ann, bob, reader, regular, puppet, carl, dora] =
             std::array::from_fn(|_| Keys::generate());
         let [by_ann, by_bob, by_carl, by_dora] =
@@ -330,18 +421,79 @@ mod tests {
 
         let themes = Index::build(&db, List::Themes).await?;
         let readers = BTreeSet::from([reader.public_key(), regular.public_key()]);
-        let kept: BTreeSet<PublicKey> = themes.members(1).iter().map(|(key, _)| **key).collect();
-        assert_eq!(kept, BTreeSet::from([ann.public_key(), bob.public_key()]));
+        assert_eq!(
+            keys(themes.members(1)),
+            BTreeSet::from([ann.public_key(), bob.public_key()])
+        );
         assert_eq!(themes.authors[&ann.public_key()].engagers(), readers);
         assert_eq!(
             themes.authors[&ann.public_key()].own_group(),
             BTreeSet::from([puppet.public_key()])
         );
-        let left_out: BTreeSet<PublicKey> =
-            themes.left_out(1).iter().map(|(key, _)| **key).collect();
         assert_eq!(
-            left_out,
+            keys(themes.left_out(1)),
             BTreeSet::from([carl.public_key(), dora.public_key()])
+        );
+
+        drop(db);
+        std::fs::remove_dir_all(path)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn keeps_a_reporter_that_a_key_of_the_network_confirms() -> Result<()> {
+        let path =
+            std::env::temp_dir().join(format!("agate-test-{}", Keys::generate().public_key()));
+        let db = NostrLmdb::open(&path).await?;
+
+        let [
+            ann,
+            bob,
+            reader,
+            regular,
+            newcomer,
+            spammer,
+            troll,
+            puppet,
+            victim,
+        ] = std::array::from_fn(|_| Keys::generate());
+        let (by_ann, by_bob) = (theme(&ann)?, theme(&bob)?);
+        let confirmation = report(&reader, &spammer)?;
+        let events = [
+            like(&reader, &by_ann)?,
+            like(&reader, &by_bob)?,
+            like(&regular, &by_ann)?,
+            like(&regular, &by_bob)?,
+            report(&newcomer, &spammer)?,
+            report(&troll, &victim)?,
+            report(&puppet, &victim)?,
+            confirmation.clone(),
+            by_ann,
+            by_bob,
+        ];
+        for event in &events {
+            db.save_event(event).await?;
+        }
+
+        let reporters = Index::build(&db, List::Reporters).await?;
+        assert_eq!(
+            keys(reporters.members(1)),
+            BTreeSet::from([newcomer.public_key()])
+        );
+        let kept = &reporters.authors[&newcomer.public_key()];
+        let proofs: Vec<EventId> = kept.of(CONFIRMATION).map(|e| e.proof).collect();
+        assert_eq!(proofs, [confirmation.id]);
+        let title = kept.works.values().next().unwrap().title.as_deref();
+        assert!(title.unwrap().starts_with("spam: npub1"));
+        // The reader is confirmed by a key that is not part of the network, like the other two.
+        assert_eq!(
+            keys(reporters.left_out(1)),
+            BTreeSet::from([reader.public_key(), troll.public_key(), puppet.public_key()])
+        );
+        let themes = Index::build(&db, List::Themes).await?;
+        assert_eq!(
+            keys(themes.members(1)),
+            BTreeSet::from([ann.public_key(), bob.public_key()])
         );
 
         drop(db);

@@ -43,21 +43,31 @@ impl Network {
     pub fn outside(&self, author: &PublicKey, engager: &PublicKey) -> bool {
         match (self.positions.get(author), self.positions.get(engager)) {
             (Some(&author), Some(&engager)) => self.graph.outside(author, engager),
+            (None, Some(&engager)) => self.graph.in_network(engager),
             _ => false,
         }
     }
 }
 
+/// Where the network is once a node is gone.
+enum Without {
+    /// In the node's own component: a position in its `cut`, or their number for everything else.
+    Piece(usize),
+    /// In another component.
+    Elsewhere(Range<usize>),
+}
+
 struct Graph {
     /// When the depth-first walk entered each node. A subtree of the walk is a range of these.
     entered: Vec<usize>,
-    /// The largest connected component.
-    main: Range<usize>,
+    /// Connected components, in the order the walk met them.
+    components: Vec<Range<usize>>,
+    /// The component that is larger than all others.
+    main: Option<Range<usize>>,
     /// Per node, the subtrees that it alone ties to the rest.
     cut: Vec<Vec<Range<usize>>>,
-    /// Per node, the piece that is the network once the node is gone: a position in `cut`,
-    /// or its length for everything else. `None` when no piece is larger than all others.
-    network: Vec<Option<usize>>,
+    /// Per node, `None` when no piece of the graph without it is larger than all others.
+    network: Vec<Option<Without>>,
 }
 
 impl Graph {
@@ -106,34 +116,37 @@ impl Graph {
             components.push(start..clock);
         }
 
-        let main = components
-            .iter()
-            .max_by_key(|component| component.len())
-            .cloned()
-            .unwrap_or(0..0);
-        let runner_up = components
-            .iter()
-            .filter(|component| **component != main)
-            .map(Range::len)
-            .max()
-            .unwrap_or(0);
+        let mut largest: Vec<&Range<usize>> = components.iter().collect();
+        largest.sort_by_key(|component| std::cmp::Reverse(component.len()));
+        largest.truncate(3);
+        let len = |component: Option<&&Range<usize>>| component.map_or(0, |c| c.len());
+        let main = (len(largest.first()) > len(largest.get(1))).then(|| largest[0].clone());
+
         let network = (0..count)
             .map(|node| {
-                if !main.contains(&entered[node]) {
-                    return None;
-                }
+                let own = component(&components, entered[node]);
+                let mut others = largest.iter().filter(|other| **other != own);
+                let (other, next_other) = (others.next(), others.next());
+
                 let cut_off: usize = cut[node].iter().map(Range::len).sum();
                 let mut pieces: Vec<(usize, usize)> = cut[node]
                     .iter()
                     .map(Range::len)
-                    .chain([main.len() - 1 - cut_off])
+                    .chain([own.len() - 1 - cut_off])
                     .enumerate()
                     .map(|(piece, size)| (size, piece))
                     .collect();
                 pieces.sort_unstable();
                 let (size, piece) = pieces.pop()?;
                 let next = pieces.last().map_or(0, |(size, _)| *size);
-                (size > next.max(runner_up)).then_some(piece)
+
+                if size > next.max(len(other)) {
+                    Some(Without::Piece(piece))
+                } else if len(other) > size.max(len(next_other)) {
+                    other.map(|other| Without::Elsewhere((*other).clone()))
+                } else {
+                    None
+                }
             })
             .collect();
 
@@ -142,19 +155,35 @@ impl Graph {
             main,
             cut,
             network,
+            components,
         }
     }
 
-    fn outside(&self, node: usize, neighbor: usize) -> bool {
-        let at = self.entered[neighbor];
-        let cut = &self.cut[node];
-        let below = cut.partition_point(|subtree| subtree.end <= at);
-        let piece = match cut.get(below) {
-            Some(subtree) if subtree.contains(&at) => below,
-            _ => cut.len(),
-        };
-        self.main.contains(&at) && self.network[node] == Some(piece)
+    fn in_network(&self, node: usize) -> bool {
+        let at = self.entered[node];
+        self.main.as_ref().is_some_and(|main| main.contains(&at))
     }
+
+    fn outside(&self, node: usize, other: usize) -> bool {
+        let at = self.entered[other];
+        match &self.network[node] {
+            None => false,
+            Some(Without::Elsewhere(component)) => component.contains(&at),
+            Some(Without::Piece(piece)) => {
+                let cut = &self.cut[node];
+                let below = cut.partition_point(|subtree| subtree.end <= at);
+                let found = match cut.get(below) {
+                    Some(subtree) if subtree.contains(&at) => below,
+                    _ => cut.len(),
+                };
+                found == *piece && component(&self.components, self.entered[node]).contains(&at)
+            }
+        }
+    }
+}
+
+fn component(components: &[Range<usize>], at: usize) -> &Range<usize> {
+    &components[components.partition_point(|component| component.end <= at)]
 }
 
 #[cfg(test)]
@@ -245,11 +274,11 @@ mod tests {
                 .collect();
             let (neighbors, graph) = graph(count, &ties);
             for node in 0..count {
-                for &neighbor in &neighbors[node] {
+                for other in (0..count).filter(|other| *other != node) {
                     assert_eq!(
-                        graph.outside(node, neighbor),
-                        outside_by_definition(&neighbors, node, neighbor),
-                        "{node} and {neighbor} in {ties:?}"
+                        graph.outside(node, other),
+                        outside_by_definition(&neighbors, node, other),
+                        "{node} and {other} in {ties:?}"
                     );
                 }
             }

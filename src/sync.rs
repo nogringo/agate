@@ -73,6 +73,7 @@ pub async fn run(
         let indexes = Index::all(db).await?;
         let works: Vec<&Coordinate> = indexes
             .iter()
+            .filter(|index| index.list != List::Reporters)
             .flat_map(|index| index.authors.values())
             .flat_map(|author| author.works.keys())
             .collect();

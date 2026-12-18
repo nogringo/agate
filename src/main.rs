@@ -33,7 +33,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Download articles, specs, themes and the engagement around them
+    /// Download articles, specs, themes, the engagement around them, and reports
     Sync {
         /// Relay to read from (repeatable)
         #[arg(long = "relay", default_values = DEFAULT_RELAYS)]
@@ -47,13 +47,13 @@ enum Command {
         #[arg(long)]
         profiles_only: bool,
     },
-    /// Build an authors list from the local store
+    /// Build a list from the local store
     Authors {
-        /// Which authors list to build
+        /// Which list to build
         #[arg(long, value_enum, default_value_t = List::Articles)]
         list: List,
 
-        /// Distinct keys from outside the author's own group that must have engaged with its work
+        /// Distinct keys that must count: from outside the author's own group, or for a reporter of the network
         #[arg(long, default_value_t = 1)]
         min_engagers: usize,
 
@@ -63,11 +63,11 @@ enum Command {
     },
     /// Print a list as Markdown, with names, works and who engaged, to read by hand
     Review {
-        /// Which authors list to print
+        /// Which list to print
         #[arg(long, value_enum, default_value_t = List::Articles)]
         list: List,
 
-        /// Distinct keys from outside the author's own group that must have engaged with its work
+        /// Distinct keys that must count: from outside the author's own group, or for a reporter of the network
         #[arg(long, default_value_t = 1)]
         min_engagers: usize,
 
@@ -81,7 +81,7 @@ enum Command {
         #[arg(long, default_value = "site/data")]
         out: PathBuf,
 
-        /// Distinct keys from outside the author's own group that must have engaged with its work
+        /// Distinct keys that must count: from outside the author's own group, or for a reporter of the network
         #[arg(long, default_value_t = 1)]
         min_engagers: usize,
     },

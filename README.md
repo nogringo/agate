@@ -2,7 +2,7 @@
 
 Agate produces lists of Nostr public keys you can trust. A relay, a push server, a Blossom server or a client downloads a list and decides on its own whether to let an event, a blob or a notification through.
 
-Agate is at an early stage: only first drafts of the article authors, spec authors and theme creators lists exist.
+Agate is at an early stage: only first drafts of the article authors, spec authors, theme creators and reporters lists exist.
 
 ## Why
 
@@ -38,7 +38,7 @@ Agate does not replace a follow-based web of trust: keep yours for the home feed
 
 The first step is the article authors list: build it, read it by hand, and measure how many legitimate comments a web of trust hides compared with Agate.
 
-A first draft of that list can be built today, and one of the spec authors and theme creators lists with `--list specs` and `--list themes`:
+A first draft of that list can be built today, and one of the spec authors, theme creators and reporters lists with `--list specs`, `--list themes` and `--list reporters`:
 
 ```sh
 cargo run --release -- sync --days 30
@@ -47,13 +47,16 @@ cargo run --release -- review > review.md
 cargo run --release -- authors --list specs
 cargo run --release -- review --list specs > specs.md
 cargo run --release -- authors --list themes
+cargo run --release -- authors --list reporters
 ```
 
-`sync` downloads articles (`kind:30023`), specs (`kind:30817`), themes (`kind:36767`) and what others did with them into a local store: NIP-22 comments, `kind:1` notes that reference them, reactions and zap receipts. A zap counts for the key that signed the zap request inside the receipt. `authors` keeps the authors that at least one key from outside their own group engaged with, and `authors --json` adds the ids of the events that prove each membership. `review` prints the same list as Markdown to read by hand: each author's name and articles, then who engaged and what they wrote, and at the end the authors the group rule leaves out. Both commands take `--list specs` or `--list themes` to build the spec authors or theme creators list instead, by the same rule.
+`sync` downloads articles (`kind:30023`), specs (`kind:30817`), themes (`kind:36767`) and what others did with them into a local store: NIP-22 comments, `kind:1` notes that reference them, reactions and zap receipts. A zap counts for the key that signed the zap request inside the receipt. It also downloads reports (`kind:1984`). `authors` keeps the authors that at least one key from outside their own group engaged with, and `authors --json` adds the ids of the events that prove each membership. `review` prints the same list as Markdown to read by hand: each author's name and articles, then who engaged and what they wrote, and at the end the authors the group rule leaves out. Both commands take `--list specs` or `--list themes` to build the spec authors or theme creators list instead, by the same rule.
 
 An author's own group is every key that reaches the network only through that author. Agate ties each engager to the authors it engaged with, across all lists, and calls the largest set of keys tied together the network. An engager counts for an author when it still belongs to the network once the author is taken out. So a key that engaged with no one else does not count, and keys that only engage with each other stay out together.
 
-Not done yet: reports and the halo. The group rule also has a gap: a second key that engages with a known author as well counts as coming from outside.
+`--list reporters` builds the reporters list. A report is confirmed when another key reports the same person, whatever the note or the reason. Reports cost nothing and anyone can repeat one, so they tie no one into the network: the key that confirms must belong to it already, through its engagement.
+
+Not done yet: the halo and the lists of people who engage. Two gaps remain: a second key that engages with a known author as well counts as coming from outside, and a key that repeats someone else's report is confirmed by it.
 
 ## Website
 

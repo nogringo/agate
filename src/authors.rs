@@ -5,7 +5,7 @@ use nostr_lmdb::NostrLmdb;
 use nostr_sdk::prelude::*;
 use serde::Serialize;
 
-use crate::index::{ACTIONS, Index};
+use crate::index::{ACTIONS, ACTORS, Index};
 use crate::list::List;
 
 #[derive(Serialize)]
@@ -34,10 +34,13 @@ pub async fn run(db: &NostrLmdb, list: List, min_engagers: usize, json: bool) ->
                         list.plural(),
                         author.works.values().map(|work| work.id).collect(),
                     )]),
-                    proofs: ACTIONS
+                    proofs: list
+                        .actions()
                         .iter()
-                        .enumerate()
-                        .map(|(action, name)| (*name, author.of(action).map(|e| e.proof).collect()))
+                        .map(|action| {
+                            let proofs = author.of(*action).map(|e| e.proof).collect();
+                            (ACTIONS[*action], proofs)
+                        })
                         .collect(),
                 })
             })
@@ -46,29 +49,38 @@ pub async fn run(db: &NostrLmdb, list: List, min_engagers: usize, json: bool) ->
         return Ok(());
     }
 
+    let columns = list.actions().iter().map(|action| ACTORS[*action]);
     println!(
-        "npub\t{}\tengagers\tcommenters\trepliers\treactors\tzappers",
-        list.plural()
+        "npub\t{}\tengagers\t{}",
+        list.plural(),
+        columns.collect::<Vec<_>>().join("\t")
     );
     for (pubkey, author) in &members {
-        let [commenters, repliers, reactors, zappers] =
-            std::array::from_fn(|action| author.engagers_by(action).len());
+        let by_action = list
+            .actions()
+            .iter()
+            .map(|action| author.engagers_by(*action).len().to_string());
         println!(
-            "{}\t{}\t{}\t{commenters}\t{repliers}\t{reactors}\t{zappers}",
+            "{}\t{}\t{}\t{}",
             pubkey.to_bech32()?,
             author.works.len(),
             author.engagers().len(),
+            by_action.collect::<Vec<_>>().join("\t"),
         );
     }
-    let [comments, replies, reactions, zaps] = index.events;
+    let events = list
+        .actions()
+        .iter()
+        .map(|action| format!("{} {}", index.events[*action], ACTIONS[*action]));
     eprintln!(
-        "{} of {} {} kept, {} left out for lack of engagement from outside their own group ({} {}, {comments} comments, {replies} replies, {reactions} reactions, {zaps} zap receipts)",
+        "{} of {} {} kept, {} left out with too few keys that count ({} {}, {})",
         members.len(),
         index.authors.len(),
         list.people(),
         index.left_out(min_engagers).len(),
         index.work_count(),
         list.plural(),
+        events.collect::<Vec<_>>().join(", "),
     );
     Ok(())
 }

@@ -30,6 +30,7 @@
   --reply: #7cb4dc;
   --reaction: #c24e2b;
   --zap: #e2a21f;
+  --confirmation: #7a4a8c;
 
   --step--1: 0.875rem;
   --step-0: 1rem;
@@ -52,6 +53,7 @@
     --reply: #a5d0ee;
     --reaction: #e0704a;
     --zap: #edb43c;
+    --confirmation: #b48ad0;
   }
 }
 
@@ -136,6 +138,7 @@ code {
 .a1 { --hue: var(--reply); }
 .a2 { --hue: var(--reaction); }
 .a3 { --hue: var(--zap); }
+.a4 { --hue: var(--confirmation); }
 .n0 { --hue: color-mix(in oklab, var(--soft) 55%, var(--stone)); }
 .n1 { --hue: color-mix(in oklab, var(--soft) 30%, var(--stone)); }
 .n2 { --hue: color-mix(in oklab, var(--soft) 42%, var(--stone)); }

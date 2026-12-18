@@ -4,7 +4,9 @@ use anyhow::Result;
 use nostr_lmdb::NostrLmdb;
 use nostr_sdk::prelude::*;
 
-use crate::index::{Author, COMMENT, Engagement, Index, REACTION, REPLY, ZAP};
+use crate::index::{
+    ACTORS, Author, COMMENT, CONFIRMATION, Engagement, Index, REACTION, REPLY, ZAP,
+};
 use crate::list::List;
 
 const VIEWER: &str = "https://njump.me";
@@ -38,8 +40,9 @@ pub async fn run(
 
     println!("# {}\n", capitalized(title));
     println!(
-        "{kept} of {} {title} have at least {min_engagers} key from outside their own group engaging with their {plural}. Showing {}.",
+        "{kept} of {} {title} have at least {min_engagers} key {}. Showing {}.",
         index.authors.len(),
+        list.counted(),
         members.len(),
     );
     if names.known.is_empty() {
@@ -48,28 +51,32 @@ pub async fn run(
 
     for (rank, (pubkey, author)) in members.iter().enumerate() {
         println!("\n## {}. {}\n", rank + 1, names.link(pubkey)?);
-        let [commenters, repliers, reactors, zappers] =
-            std::array::from_fn(|action| author.engagers_by(action).len());
+        let by_action = list
+            .actions()
+            .iter()
+            .map(|action| format!("{} {}", author.engagers_by(*action).len(), ACTORS[*action]));
         println!(
-            "{} {plural}. {} engagers: {commenters} commenters, {repliers} repliers, {reactors} reactors, {zappers} zappers.",
+            "{} {plural}. {} engagers: {}.",
             author.works.len(),
             author.engagers().len(),
+            by_action.collect::<Vec<_>>().join(", "),
         );
         works(author, list)?;
-        engagement(author, &names)?;
+        engagement(author, list, &names)?;
     }
 
     if !left_out.is_empty() {
         println!("\n## Left out\n");
         println!(
-            "{set_aside} {title} have enough keys engaging with their {plural}, but too few from outside their own group. Showing {}.\n",
+            "{set_aside} {title} would be kept if every key counted. Showing {}.\n",
             left_out.len(),
         );
         for (pubkey, author) in &left_out {
             println!(
-                "- {}, {} counted. Own group: {}",
+                "- {}, {} counted. {}: {}",
                 names.link(pubkey)?,
                 author.engagers().len(),
+                list.set_aside(),
                 names.links(&author.own_group())?,
             );
         }
@@ -106,7 +113,7 @@ fn works(author: &Author, list: List) -> Result<()> {
     Ok(())
 }
 
-fn engagement(author: &Author, names: &Names) -> Result<()> {
+fn engagement(author: &Author, list: List, names: &Names) -> Result<()> {
     println!("\n### Engagement\n");
     for (action, verb) in [(COMMENT, "commented"), (REPLY, "replied")] {
         let mut events: Vec<&Engagement> = author.of(action).collect();
@@ -139,9 +146,14 @@ fn engagement(author: &Author, names: &Names) -> Result<()> {
     if !zappers.is_empty() {
         println!("- Zaps: {}", names.links(&zappers)?);
     }
+    let confirmers = author.engagers_by(CONFIRMATION);
+    if !confirmers.is_empty() {
+        println!("- Confirmed by: {}", names.links(&confirmers)?);
+    }
     let own_group = author.own_group();
     if !own_group.is_empty() {
-        println!("- Own group, not counted: {}", names.links(&own_group)?);
+        let label = list.set_aside();
+        println!("- {label}, not counted: {}", names.links(&own_group)?);
     }
     Ok(())
 }

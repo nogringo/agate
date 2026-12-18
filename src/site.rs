@@ -47,7 +47,8 @@ struct Member {
     /// Every work someone engaged with, then the most recent of the others.
     shown: Vec<Work>,
     engagement: Vec<Act>,
-    /// Keys that engaged without counting, because they belong to the member's own group.
+    /// Keys that engaged without counting: the member's own group, or for a reporter keys
+    /// that are not part of the network.
     own_group: usize,
 }
 
@@ -92,7 +93,11 @@ pub async fn run(db: &NostrLmdb, min_engagers: usize, out: &Path) -> Result<()> 
             min_engagers,
             candidates: index.authors.len(),
             works: index.work_count(),
-            events: ACTIONS.into_iter().zip(index.events).collect(),
+            events: list
+                .actions()
+                .iter()
+                .map(|action| (ACTIONS[*action], index.events[*action]))
+                .collect(),
             members: members
                 .iter()
                 .map(|(pubkey, author)| member(list, positions[*pubkey], author, &positions))

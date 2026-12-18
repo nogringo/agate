@@ -5,6 +5,7 @@ const LISTS = [
   { id: "articles", title: "Article authors", one: "Article author", who: "Author", a: "an article", work: "article", works: "articles" },
   { id: "specs", title: "Spec authors", one: "Spec author", who: "Author", a: "a spec", work: "spec", works: "specs" },
   { id: "themes", title: "Theme creators", one: "Theme creator", who: "Creator", a: "a theme", work: "theme", works: "themes" },
+  { id: "reports", title: "Reporters", one: "Reporter", who: "Reporter", a: "a report", work: "report", works: "reports", engaged: "confirmed", counted: "of the network confirming their reports", aside: "that are not part of the network" },
 ];
 // Same order as ACTIONS in src/index.rs.
 const ACTIONS = [
@@ -12,9 +13,10 @@ const ACTIONS = [
   { did: "replied", one: "reply", many: "replies" },
   { did: "reacted", one: "reaction", many: "reactions" },
   { did: "zapped", one: "zap", many: "zaps" },
+  { did: "confirmed", one: "confirmation", many: "confirmations" },
 ];
 // A key that did several things gets the band of the costliest one.
-const BAND_ORDER = [0, 1, 3, 2];
+const BAND_ORDER = [0, 1, 3, 2, 4];
 const VIEWER = "https://njump.me";
 const PAGE = 200;
 const ACTS_SHOWN = 3;
@@ -178,7 +180,7 @@ function listView(list) {
   }
   const floor = data.min_engagers > 1 ? `at least ${fmt(data.min_engagers)} keys` : "at least one key";
   intro.append(
-    h("p", { class: "lede" }, `${fmt(members.length)} of ${fmt(data.candidates)} people who published ${list.a} have ${floor} from outside their own group engaging with their work.`),
+    h("p", { class: "lede" }, `${fmt(members.length)} of ${fmt(data.candidates)} people who published ${list.a} have ${floor} ${list.counted ?? "from outside their own group engaging with their work"}.`),
   );
   if (!members.length) return [intro, h("p", { class: "notice" }, "No one is on this list yet.")];
 
@@ -223,6 +225,7 @@ function listView(list) {
   });
 
   const chips = ACTIONS.map((action, i) => {
+    if (!(action.many in data.events)) return null;
     const having = members.filter((made) => made.counts[i]).length;
     const chip = h(
       "button",
@@ -300,7 +303,7 @@ function actLine(act, list) {
       { class: "what" },
       h("span", { class: "did" }, ACTIONS[act.action].did),
       said && (act.action === 2 ? ` ${said}` : [" ", h("q", {}, said)]),
-      " on ",
+      act.action === 4 ? " " : " on ",
       h("a", { href: act.work.url, rel: "noopener" }, act.work.title || `an untitled ${list.work}`),
     ),
     h(
@@ -360,9 +363,9 @@ function membership(made) {
         h(
           "p",
           { class: "sum" },
-          `${count(engagers.length, "other key", "other keys")} engaged with ${fmt(engaged)} of ${count(made.workCount, list.work, list.works)}.`,
+          `${count(engagers.length, "other key", "other keys")} ${list.engaged ?? "engaged with"} ${fmt(engaged)} of ${count(made.workCount, list.work, list.works)}.`,
         ),
-        made.ownGroup > 0 && h("p", { class: "caption" }, `Not counted: ${count(made.ownGroup, "key", "keys")} from their own group.`),
+        made.ownGroup > 0 && h("p", { class: "caption" }, `Not counted: ${count(made.ownGroup, "key", "keys")} ${list.aside ?? "from their own group"}.`),
         h(
           "ul",
           { class: "legend" },
@@ -396,7 +399,7 @@ function membership(made) {
           h("span", { class: "tally" }, work.acts ? count(work.acts, "engagement", "engagements") : "none yet"),
         ),
       ),
-      quiet > 0 && h("li", { class: "rest" }, `and ${fmt(quiet)} more that no one engaged with`),
+      quiet > 0 && h("li", { class: "rest" }, `and ${fmt(quiet)} more that no one ${list.engaged ?? "engaged with"}`),
     ),
   );
 }
@@ -439,7 +442,7 @@ function verdict(who) {
   if (who.gave.length) {
     return `Not on a list. This key is here because it engaged with ${count(who.gave.length, "person", "people")} who are. Unknown is not a no.`;
   }
-  return "Unknown. This key is on no list. Unknown is not a no: it only means that no one else was seen engaging with an article, a spec or a theme from this key.";
+  return "Unknown. This key is on no list. Unknown is not a no: it only means that no one else was seen engaging with an article, a spec or a theme from this key, or confirming one of its reports.";
 }
 
 function keyView(npub) {
