@@ -19,11 +19,7 @@ use nostr_sdk::prelude::RelayUrl;
 
 use crate::list::List;
 
-const DEFAULT_RELAYS: [&str; 3] = [
-    "wss://relay.primal.net",
-    "wss://relay.damus.io",
-    "wss://relay.ditto.pub",
-];
+const DEFAULT_RELAYS: [&str; 2] = ["wss://relay.primal.net", "wss://relay.ditto.pub"];
 
 #[derive(Parser)]
 #[command(about = "Lists of Nostr public keys you can trust")]
