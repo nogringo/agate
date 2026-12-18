@@ -166,7 +166,7 @@ fn capitalized(word: &str) -> String {
 }
 
 /// One line of text, short enough to scan.
-fn excerpt(text: &str) -> String {
+pub fn excerpt(text: &str) -> String {
     let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
     match line.char_indices().nth(EXCERPT_CHARS) {
         Some((end, _)) => format!("{}...", &line[..end]),

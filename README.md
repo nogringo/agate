@@ -52,3 +52,14 @@ cargo run --release -- authors --list themes
 `sync` downloads articles (`kind:30023`), specs (`kind:30817`), themes (`kind:36767`) and what others did with them into a local store: NIP-22 comments, `kind:1` notes that reference them, reactions and zap receipts. A zap counts for the key that signed the zap request inside the receipt. `authors` keeps the authors that at least one other key engaged with, and `authors --json` adds the ids of the events that prove each membership. `review` prints the same list as Markdown to read by hand: each author's name and articles, then who engaged and what they wrote. Both commands take `--list specs` or `--list themes` to build the spec authors or theme creators list instead, by the same rule.
 
 Not done yet: reports, the halo, and the rule that engagement must come from outside the author's own group. For now any other key counts.
+
+## Website
+
+`site/` is a static page to explore the lists: who is on each one, who engaged with their work, and a link to every event that proves it. Paste a key in its search box to see which lists it is on. The `site` command writes the data the page reads into `site/data`:
+
+```sh
+cargo run --release -- site
+python3 -m http.server -d site
+```
+
+Then open http://localhost:8000. To put it online, run `site` and upload the `site` folder to any static host.

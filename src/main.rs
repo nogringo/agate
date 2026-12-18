@@ -2,6 +2,7 @@ mod authors;
 mod index;
 mod list;
 mod review;
+mod site;
 mod sync;
 
 use std::path::PathBuf;
@@ -73,6 +74,16 @@ enum Command {
         #[arg(long)]
         limit: Option<usize>,
     },
+    /// Write the lists as JSON for the website in `site/`
+    Site {
+        /// Where the website reads its data
+        #[arg(long, default_value = "site/data")]
+        out: PathBuf,
+
+        /// Distinct other keys that must have engaged with the author's work
+        #[arg(long, default_value_t = 1)]
+        min_engagers: usize,
+    },
 }
 
 #[tokio::main]
@@ -97,5 +108,6 @@ async fn main() -> Result<()> {
             min_engagers,
             json,
         } => authors::run(&db, list, min_engagers, json).await,
+        Command::Site { out, min_engagers } => site::run(&db, min_engagers, &out).await,
     }
 }
