@@ -34,7 +34,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Download articles, specs, themes, the engagement around them, and reports
+    /// Download the works of every list, the engagement around them, and reports
     Sync {
         /// Relay to read everything from (repeatable)
         #[arg(long = "relay", default_values = DEFAULT_RELAYS)]

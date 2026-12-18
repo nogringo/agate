@@ -8,23 +8,53 @@ use crate::list::List;
 use crate::network::Network;
 use crate::store::scan;
 
-pub const ACTIONS: [&str; 5] = ["comments", "replies", "reactions", "zaps", "confirmations"];
-pub const ACTORS: [&str; 5] = [
+pub const ACTIONS: [&str; 8] = [
+    "comments",
+    "replies",
+    "reactions",
+    "zaps",
+    "confirmations",
+    "issues",
+    "patches",
+    "pull requests",
+];
+pub const ACTORS: [&str; 8] = [
     "commenters",
     "repliers",
     "reactors",
     "zappers",
     "confirmers",
+    "issue openers",
+    "patch senders",
+    "pull requesters",
 ];
 pub const COMMENT: usize = 0;
 pub const REPLY: usize = 1;
 pub const REACTION: usize = 2;
 pub const ZAP: usize = 3;
 pub const CONFIRMATION: usize = 4;
+pub const ISSUE: usize = 5;
+pub const PATCH: usize = 6;
+pub const PULL_REQUEST: usize = 7;
+
+/// NIP-34: what others send to a repository, which they name in an `a` tag.
+pub const GIT: [Kind; 3] = [Kind::GitIssue, Kind::GitPatch, Kind::GitPullRequest];
 
 /// Tag names that carry a work's address and its event id: NIP-22 roots, then direct references.
 const ROOT: [&str; 2] = ["A", "E"];
 const DIRECT: [&str; 2] = ["a", "e"];
+
+/// Every way to engage with a work: the action, the kind that carries it, and the tags
+/// that name the work.
+pub const ENGAGEMENT: [(usize, Kind, [&str; 2]); 7] = [
+    (COMMENT, Kind::Comment, ROOT),
+    (REPLY, Kind::TextNote, DIRECT),
+    (REACTION, Kind::Reaction, DIRECT),
+    (ZAP, Kind::ZapReceipt, DIRECT),
+    (ISSUE, GIT[0], DIRECT),
+    (PATCH, GIT[1], DIRECT),
+    (PULL_REQUEST, GIT[2], DIRECT),
+];
 
 pub struct Work {
     pub id: EventId,
@@ -131,13 +161,7 @@ impl Index {
             indexes.push(index);
         }
 
-        let engagement = [
-            (COMMENT, Kind::Comment, ROOT),
-            (REPLY, Kind::TextNote, DIRECT),
-            (REACTION, Kind::Reaction, DIRECT),
-            (ZAP, Kind::ZapReceipt, DIRECT),
-        ];
-        for (action, kind, tags) in engagement {
+        for (action, kind, tags) in ENGAGEMENT {
             let credit = |event: Event| {
                 let request = (action == ZAP).then(|| zap_request(&event)).flatten();
                 let signed = match action {
@@ -146,10 +170,10 @@ impl Index {
                     REACTION if event.content == "-" => None,
                     _ => Some(&event),
                 };
-                let earned = indexes
+                let open_to_it = indexes
                     .iter_mut()
-                    .filter(|index| index.list != List::Reporters);
-                for index in earned {
+                    .filter(|index| index.list.actions().contains(&action));
+                for index in open_to_it {
                     if !index.targets(&event, tags).is_empty() {
                         index.events[action] += 1;
                     }
@@ -169,10 +193,10 @@ impl Index {
             let Some(identifier) = work.tags.identifier() else {
                 return;
             };
-            let title = work
-                .tags
-                .iter()
-                .find(|tag| tag.kind() == "title")
+            let tag = |name: &str| work.tags.iter().find(|tag| tag.kind() == name);
+            // Repositories and apps carry a `name` where the others carry a `title`.
+            let title = tag("title")
+                .or_else(|| tag("name"))
                 .and_then(|tag| tag.content())
                 .map(str::to_owned);
             let coordinate = Coordinate::new(kind, work.pubkey).identifier(identifier);
@@ -290,7 +314,7 @@ impl Index {
                     engager: signed.pubkey,
                     work,
                     proof,
-                    text: signed.content.clone(),
+                    text: said(action, signed),
                     created_at: signed.created_at,
                 });
             }
@@ -314,6 +338,24 @@ impl Index {
             })
             .filter(|target| target.kind == self.list.kind())
             .collect()
+    }
+}
+
+/// The words to show for an engagement. An issue or a pull request has a subject, and a
+/// patch is a whole `git format-patch` mail, of which only the subject line reads well.
+fn said(action: usize, signed: &Event) -> String {
+    let subject = || {
+        let tag = signed.tags.iter().find(|tag| tag.kind() == "subject");
+        tag.and_then(|tag| tag.content()).map(str::to_owned)
+    };
+    match action {
+        ISSUE | PULL_REQUEST => subject().unwrap_or_else(|| signed.content.clone()),
+        PATCH => {
+            let mut lines = signed.content.lines();
+            let line = lines.find_map(|line| line.strip_prefix("Subject: "));
+            line.unwrap_or_default().to_owned()
+        }
+        _ => signed.content.clone(),
     }
 }
 
@@ -391,6 +433,64 @@ mod tests {
         assert_eq!(members[0].1.engagers(), BTreeSet::from([fan.public_key()]));
         assert_eq!(themes.events[REACTION], 2);
         assert!(of(List::Specs).authors.is_empty());
+
+        drop(db);
+        std::fs::remove_dir_all(path)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn credits_an_issue_and_a_patch_to_the_repository_they_name_only() -> Result<()> {
+        let path =
+            std::env::temp_dir().join(format!("agate-test-{}", Keys::generate().public_key()));
+        let db = NostrLmdb::open(&path).await?;
+        let (maintainer, user) = (Keys::generate(), Keys::generate());
+
+        let work = |list: List, name: &str| {
+            EventBuilder::new(list.kind(), "")
+                .tag(Tag::identifier(name))
+                .tag(Tag::parse(["name", name])?)
+                .finalize(&maintainer)
+        };
+        let (repo, article) = (work(List::Repos, "agate")?, work(List::Articles, "why")?);
+        let sent = |kind: Kind, to: &Event, content: &str| {
+            let address =
+                Coordinate::new(to.kind, to.pubkey).identifier(to.tags.identifier().unwrap());
+            EventBuilder::new(kind, content)
+                .tag(Tag::parse(["a", &address.to_string()])?)
+                .tag(Tag::parse(["subject", "Panic on an empty store"])?)
+                .finalize(&user)
+        };
+        let patch = "From 1f0c\nSubject: [PATCH] skip an empty store\n---\n src/store.rs | 2 +-";
+        let events = [
+            sent(Kind::GitIssue, &repo, "Steps to reproduce: run it.")?,
+            sent(Kind::GitPatch, &repo, patch)?,
+            sent(Kind::GitIssue, &article, "Not a repository.")?,
+            repo,
+            article,
+        ];
+        for event in &events {
+            db.save_event(event).await?;
+        }
+
+        let lists = Index::load(&db).await?;
+        let of = |list| lists.iter().find(|index| index.list == list).unwrap();
+        let repos = of(List::Repos);
+        let developer = &repos.authors[&maintainer.public_key()];
+        let said = |action| {
+            developer
+                .of(action)
+                .map(|e| e.text.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(said(ISSUE), ["Panic on an empty store"]);
+        assert_eq!(said(PATCH), ["[PATCH] skip an empty store"]);
+        assert_eq!(
+            developer.works.values().next().unwrap().title.as_deref(),
+            Some("agate")
+        );
+        assert_eq!((repos.events[ISSUE], repos.events[PATCH]), (1, 1));
+        assert!(of(List::Articles).members(1).is_empty());
 
         drop(db);
         std::fs::remove_dir_all(path)?;

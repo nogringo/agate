@@ -88,7 +88,7 @@ pub async fn run(db: &NostrLmdb, min_engagers: usize, out: &Path) -> Result<()> 
             .collect();
 
         let data = Data {
-            list: list.plural(),
+            list: list.id(),
             people: list.people(),
             generated_at: Timestamp::now().as_secs(),
             min_engagers,
@@ -106,7 +106,7 @@ pub async fn run(db: &NostrLmdb, min_engagers: usize, out: &Path) -> Result<()> 
             keys: profiles(db, people).await?,
         };
 
-        let path = out.join(format!("{}.json", list.plural()));
+        let path = out.join(format!("{}.json", list.id()));
         files::replace(&path, &serde_json::to_vec(&data)?)?;
         eprintln!(
             "{}: {} {}",

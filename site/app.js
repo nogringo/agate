@@ -5,6 +5,9 @@ const LISTS = [
   { id: "articles", title: "Article authors", one: "Article author", who: "Author", a: "an article", work: "article", works: "articles" },
   { id: "specs", title: "Spec authors", one: "Spec author", who: "Author", a: "a spec", work: "spec", works: "specs" },
   { id: "themes", title: "Theme creators", one: "Theme creator", who: "Creator", a: "a theme", work: "theme", works: "themes" },
+  { id: "repos", title: "Git developers", one: "Git developer", who: "Developer", a: "a repository", work: "repository", works: "repositories" },
+  { id: "wiki", title: "Wiki authors", one: "Wiki author", who: "Author", a: "a wiki article", work: "wiki article", works: "wiki articles" },
+  { id: "apps", title: "App developers", one: "App developer", who: "Developer", a: "an app", work: "app", works: "apps" },
   { id: "reports", title: "Reporters", one: "Reporter", who: "Reporter", a: "a report", work: "report", works: "reports", engaged: "confirmed", counted: "of the network confirming their reports", aside: "that are not part of the network" },
 ];
 // Same order as ACTIONS in src/index.rs.
@@ -14,9 +17,12 @@ const ACTIONS = [
   { did: "reacted", one: "reaction", many: "reactions" },
   { did: "zapped", one: "zap", many: "zaps" },
   { did: "confirmed", one: "confirmation", many: "confirmations" },
+  { did: "opened an issue", one: "issue", many: "issues" },
+  { did: "sent a patch", one: "patch", many: "patches" },
+  { did: "opened a pull request", one: "pull request", many: "pull requests" },
 ];
 // A key that did several things gets the band of the costliest one.
-const BAND_ORDER = [0, 1, 3, 2, 4];
+const BAND_ORDER = [6, 7, 5, 0, 1, 3, 2, 4];
 const VIEWER = "https://njump.me";
 const PAGE = 200;
 const ACTS_SHOWN = 3;
@@ -442,7 +448,7 @@ function verdict(who) {
   if (who.gave.length) {
     return `Not on a list. This key is here because it engaged with ${count(who.gave.length, "person", "people")} who are. Unknown is not a no.`;
   }
-  return "Unknown. This key is on no list. Unknown is not a no: it only means that no one else was seen engaging with an article, a spec or a theme from this key, or confirming one of its reports.";
+  return "Unknown. This key is on no list. Unknown is not a no: it only means that no one else was seen engaging with an article, a spec, a theme, a repository, a wiki article or an app from this key, or confirming one of its reports.";
 }
 
 function keyView(npub) {

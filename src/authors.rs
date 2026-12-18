@@ -31,7 +31,7 @@ pub async fn run(db: &NostrLmdb, list: List, min_engagers: usize, json: bool) ->
                     pubkey: *pubkey,
                     engagers: author.engagers().len(),
                     works: BTreeMap::from([(
-                        list.plural(),
+                        list.id(),
                         author.works.values().map(|work| work.id).collect(),
                     )]),
                     proofs: list

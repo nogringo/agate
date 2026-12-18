@@ -31,6 +31,9 @@
   --reaction: #c24e2b;
   --zap: #e2a21f;
   --confirmation: #7a4a8c;
+  --issue: #8a8f2a;
+  --patch: #3f7d4c;
+  --pull: #b24a78;
 
   --step--1: 0.875rem;
   --step-0: 1rem;
@@ -54,6 +57,9 @@
     --reaction: #e0704a;
     --zap: #edb43c;
     --confirmation: #b48ad0;
+    --issue: #c3c75c;
+    --patch: #74b883;
+    --pull: #e083ad;
   }
 }
 
@@ -139,6 +145,9 @@ code {
 .a2 { --hue: var(--reaction); }
 .a3 { --hue: var(--zap); }
 .a4 { --hue: var(--confirmation); }
+.a5 { --hue: var(--issue); }
+.a6 { --hue: var(--patch); }
+.a7 { --hue: var(--pull); }
 .n0 { --hue: color-mix(in oklab, var(--soft) 55%, var(--stone)); }
 .n1 { --hue: color-mix(in oklab, var(--soft) 30%, var(--stone)); }
 .n2 { --hue: color-mix(in oklab, var(--soft) 42%, var(--stone)); }

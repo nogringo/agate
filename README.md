@@ -2,7 +2,7 @@
 
 Agate produces lists of Nostr public keys you can trust. A relay, a push server, a Blossom server or a client downloads a list and decides on its own whether to let an event, a blob or a notification through.
 
-Agate is at an early stage: only first drafts of the article authors, spec authors, theme creators and reporters lists exist.
+Agate is at an early stage: only first drafts of the lists exist, for the people who publish and for the reporters.
 
 ## Why
 
@@ -14,11 +14,11 @@ Judging strangers needs a view of the whole network, which no client has, and in
 
 Each list gathers the keys behind one such action:
 
-- Article authors, spec authors and theme creators.
-- People who engage with articles, specs or themes: comments, reactions, zaps.
+- Article authors, spec authors, theme creators, git developers, wiki authors and app developers.
+- People who engage with their work: comments, reactions, zaps, issues, patches.
 - Reporters, the way in for the many people who only read.
 
-Spammers stay away from these actions, and their low volume shows it. Once a list is worth something they will come, so a key earns its place: people from outside its own group must engage with its work, or confirm its reports. Git developers, wiki authors and app developers come next.
+Spammers stay away from these actions, and their low volume shows it. Once a list is worth something they will come, so a key earns its place: people from outside its own group must engage with its work, or confirm its reports.
 
 Around each list, a halo gathers the keys that several of its members follow, for the people who only post notes.
 
@@ -38,7 +38,7 @@ Agate does not replace a follow-based web of trust: keep yours for the home feed
 
 The first step is the article authors list: build it, read it by hand, and measure how many legitimate comments a web of trust hides compared with Agate.
 
-A first draft of that list can be built today, and one of the spec authors, theme creators and reporters lists with `--list specs`, `--list themes` and `--list reporters`:
+A first draft of that list can be built today, and one of every other list with `--list`: `specs`, `themes`, `repos`, `wiki`, `apps` and `reporters`.
 
 ```sh
 cargo run --release -- sync --days 30
@@ -47,10 +47,13 @@ cargo run --release -- review > review.md
 cargo run --release -- authors --list specs
 cargo run --release -- review --list specs > specs.md
 cargo run --release -- authors --list themes
+cargo run --release -- authors --list repos
+cargo run --release -- authors --list wiki
+cargo run --release -- authors --list apps
 cargo run --release -- authors --list reporters
 ```
 
-`sync` downloads articles (`kind:30023`), specs (`kind:30817`), themes (`kind:36767`) and what others did with them into a local store: NIP-22 comments, `kind:1` notes that reference them, reactions and zap receipts. A zap counts for the key that signed the zap request inside the receipt. It also downloads reports (`kind:1984`).
+`sync` downloads articles (`kind:30023`), specs (`kind:30817`), themes (`kind:36767`), git repositories (`kind:30617`), wiki articles (`kind:30818`), apps (`kind:32267`) and what others did with them into a local store: NIP-22 comments, `kind:1` notes that reference them, reactions and zap receipts. A zap counts for the key that signed the zap request inside the receipt. For a repository, the issues, patches and pull requests that others send to it (NIP-34) count too. It also downloads reports (`kind:1984`).
 
 `sync` first asks a few relays, `--relay` to choose them, for everything of these kinds. It then follows the outbox model (NIP-65): it reads the relay list (`kind:10002`) of every key it knows, asks the write relays of each key for its works and its engagement, and the read relays of each author for what others did with its works. What comes back names new keys and new works, so it goes around a few times. An author who publishes on none of the first relays is found as soon as a known key engaged with its work. The relays shared by the most keys are asked first, and a key is left alone once three of its relays answered. `--no-outbox` keeps to the first relays.
 
@@ -60,11 +63,13 @@ A relay that refuses a request, goes silent or drops the connection is named in 
 
 `prune --days 400` deletes the works and the engagement older than that, which keeps the store from growing forever. The lists then rest on the last 400 days only, as they do after a first `sync --days 400`.
 
-`authors` keeps the authors that at least one key from outside their own group engaged with, and `authors --json` adds the ids of the events that prove each membership. `review` prints the same list as Markdown to read by hand: each author's name and articles, then who engaged and what they wrote, and at the end the authors the group rule leaves out. Both commands take `--list specs` or `--list themes` to build the spec authors or theme creators list instead, by the same rule.
+`authors` keeps the authors that at least one key from outside their own group engaged with, and `authors --json` adds the ids of the events that prove each membership. `review` prints the same list as Markdown to read by hand: each author's name and articles, then who engaged and what they wrote, and at the end the authors the group rule leaves out. Both commands take `--list` to build another list by the same rule: `specs`, `themes`, `repos` for the git developers, `wiki` for the wiki authors and `apps` for the app developers.
 
 An author's own group is every key that reaches the network only through that author. Agate ties each engager to the authors it engaged with, across all lists, and calls the largest set of keys tied together the network. An engager counts for an author when it still belongs to the network once the author is taken out. So a key that engaged with no one else does not count, and keys that only engage with each other stay out together.
 
 `--list reporters` builds the reporters list. A report is confirmed when another key reports the same person, whatever the note or the reason. Reports cost nothing and anyone can repeat one, so they tie no one into the network: the key that confirms must belong to it already, through its engagement.
+
+A git developer is someone who announced a repository that others work with: the people who only send patches belong to the lists of people who engage. An app is a software application event (`kind:32267`), not a NIP-89 handler (`kind:31990`): most of those announce a DVM or a short-lived service.
 
 Not done yet: the halo and the lists of people who engage. Two gaps remain: a second key that engages with a known author as well counts as coming from outside, and a key that repeats someone else's report is confirmed by it.
 

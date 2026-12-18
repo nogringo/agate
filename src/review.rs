@@ -5,7 +5,8 @@ use nostr_lmdb::NostrLmdb;
 use nostr_sdk::prelude::*;
 
 use crate::index::{
-    ACTORS, Author, COMMENT, CONFIRMATION, Engagement, Index, REACTION, REPLY, ZAP,
+    ACTORS, Author, COMMENT, CONFIRMATION, Engagement, ISSUE, Index, PATCH, PULL_REQUEST, REACTION,
+    REPLY, ZAP,
 };
 use crate::list::List;
 
@@ -115,7 +116,14 @@ fn works(author: &Author, list: List) -> Result<()> {
 
 fn engagement(author: &Author, list: List, names: &Names) -> Result<()> {
     println!("\n### Engagement\n");
-    for (action, verb) in [(COMMENT, "commented"), (REPLY, "replied")] {
+    let written = [
+        (ISSUE, "opened an issue"),
+        (PATCH, "sent a patch"),
+        (PULL_REQUEST, "opened a pull request"),
+        (COMMENT, "commented"),
+        (REPLY, "replied"),
+    ];
+    for (action, verb) in written {
         let mut events: Vec<&Engagement> = author.of(action).collect();
         events.sort_by_key(|e| e.created_at);
         events.dedup_by_key(|e| e.proof);

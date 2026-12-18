@@ -12,7 +12,7 @@ use nostr_sdk::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::files;
-use crate::index::{Index, zap_request};
+use crate::index::{ENGAGEMENT, GIT, Index, zap_request};
 use crate::list::List;
 use crate::outbox::{Plan, RelayLists};
 use crate::store::scan;
@@ -51,6 +51,7 @@ fn engagement_filters() -> Vec<(&'static str, Filter)> {
                 .kind(Kind::Reaction)
                 .custom_tags(SingleLetterTag::LOWERCASE_K, k),
         ),
+        ("issues and patches", Filter::new().kinds(GIT)),
     ]
 }
 
@@ -79,6 +80,7 @@ fn inbox_filters(works: &[&Coordinate]) -> Vec<Filter> {
     vec![
         Filter::new()
             .kinds([Kind::TextNote, Kind::Reaction, Kind::ZapReceipt])
+            .kinds(GIT)
             .coordinates(works.iter().copied()),
         Filter::new()
             .kind(Kind::Comment)
@@ -298,12 +300,7 @@ pub async fn run(
 pub async fn prune(db: &NostrLmdb, state: &Path, days: u64) -> Result<()> {
     let cutoff = Timestamp::now() - Duration::from_secs(days * 86_400);
     // Profiles and relay lists stay: the one in use can be of any age.
-    let engagement = [
-        Kind::Comment,
-        Kind::TextNote,
-        Kind::Reaction,
-        Kind::ZapReceipt,
-    ];
+    let engagement = ENGAGEMENT.map(|(_, kind, _)| kind);
     let mut deleted = 0;
     for kind in List::ALL.map(List::kind).into_iter().chain(engagement) {
         let old = Filter::new().kind(kind).until(cutoff);
@@ -333,13 +330,7 @@ async fn people(db: &NostrLmdb) -> Result<BTreeSet<PublicKey>> {
         scan(db, Filter::new().kind(kind), author).await?;
     }
 
-    let engagement = [
-        Kind::Comment,
-        Kind::TextNote,
-        Kind::Reaction,
-        Kind::ZapReceipt,
-    ];
-    for kind in engagement {
+    for (_, kind, _) in ENGAGEMENT {
         let engaged = |event: Event| {
             if event.kind == Kind::ZapReceipt {
                 people.extend(zap_request(&event).map(|request| request.pubkey));
