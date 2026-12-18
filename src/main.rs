@@ -2,6 +2,7 @@ mod authors;
 mod index;
 mod list;
 mod network;
+mod outbox;
 mod review;
 mod site;
 mod sync;
@@ -11,6 +12,7 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use nostr_lmdb::NostrLmdb;
+use nostr_sdk::prelude::RelayUrl;
 
 use crate::list::List;
 
@@ -35,9 +37,13 @@ struct Cli {
 enum Command {
     /// Download articles, specs, themes, the engagement around them, and reports
     Sync {
-        /// Relay to read from (repeatable)
+        /// Relay to read everything from (repeatable)
         #[arg(long = "relay", default_values = DEFAULT_RELAYS)]
-        relays: Vec<String>,
+        relays: Vec<RelayUrl>,
+
+        /// Only read from the `--relay` relays, without following NIP-65 relay lists
+        #[arg(long)]
+        no_outbox: bool,
 
         /// Only go back this many days
         #[arg(long)]
@@ -96,9 +102,10 @@ async fn main() -> Result<()> {
     match cli.command {
         Command::Sync {
             relays,
+            no_outbox,
             days,
             profiles_only,
-        } => sync::run(&db, &relays, days, profiles_only).await,
+        } => sync::run(&db, &relays, !no_outbox, days, profiles_only).await,
         Command::Review {
             list,
             min_engagers,

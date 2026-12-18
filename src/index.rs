@@ -328,7 +328,7 @@ fn reason(report: &Event) -> &str {
 }
 
 /// The zap request inside a receipt: the only part of a zap its sender signs.
-fn zap_request(receipt: &Event) -> Option<Event> {
+pub fn zap_request(receipt: &Event) -> Option<Event> {
     let description = receipt
         .tags
         .iter()
