@@ -91,7 +91,7 @@ impl List {
         match self {
             List::Reporters => "of the network confirming their reports".to_owned(),
             _ => format!(
-                "from outside their own group engaging with their {}",
+                "of the network, from outside their own group, engaging with their {}",
                 self.plural()
             ),
         }
@@ -101,7 +101,7 @@ impl List {
     pub fn set_aside(self) -> &'static str {
         match self {
             List::Reporters => "Not in the network",
-            _ => "Own group",
+            _ => "Not in the network, or own group",
         }
     }
 

@@ -18,13 +18,13 @@ Each list gathers the keys behind one such action:
 - People who engage with their work: comments, reactions, zaps, issues, patches.
 - Reporters, the way in for the many people who only read.
 
-Spammers stay away from these actions, and their low volume shows it. Once a list is worth something they will come, so a key earns its place: people from outside its own group must engage with its work, or confirm its reports.
+Spammers stay away from these actions, and their low volume shows it. Once a list is worth something they will come, so a key earns its place: keys that already belong to the network, from outside its own group, must engage with its work, or confirm its reports.
 
 Around each list, a halo gathers the keys that several of its members follow, for the people who only post notes.
 
 ## Proofs
 
-Every membership rests on signed events: the article, the comments of others, the confirmed reports. Anyone can check them with a few requests, so no one has to take Agate's word for it.
+Every membership rests on signed events: the article, the comments of others, the confirmed reports. The lists start from a few seed keys that are published with them, so anyone can check a membership with a few requests, back to a seed, and no one has to take Agate's word for it.
 
 ## Using a list
 
@@ -38,7 +38,7 @@ Agate does not replace a follow-based web of trust: keep yours for the home feed
 
 The first step is the article authors list: build it, read it by hand, and measure how many legitimate comments a web of trust hides compared with Agate.
 
-A first draft of that list can be built today, and one of every other list with `--list`: `specs`, `themes`, `repos`, `wiki`, `apps` and `reporters`.
+A first draft of that list can be built today, and one of every other list with `--list`: `specs`, `themes`, `repos`, `wiki`, `apps` and `reporters`. The lists start from seeds, a few keys you choose: write them in `seeds.txt`, one npub or hex key per line, before you build a list.
 
 ```sh
 cargo run --release -- sync --days 30
@@ -63,19 +63,21 @@ A relay that refuses a request, goes silent or drops the connection is named in 
 
 `prune --days 400` deletes the works and the engagement older than that, which keeps the store from growing forever. The lists then rest on the last 400 days only, as they do after a first `sync --days 400`.
 
-`authors` keeps the authors that at least one key from outside their own group engaged with, and `authors --json` adds the ids of the events that prove each membership. `review` prints the same list as Markdown to read by hand: each author's name and articles, then who engaged and what they wrote, and at the end the authors the group rule leaves out. Both commands take `--list` to build another list by the same rule: `specs`, `themes`, `repos` for the git developers, `wiki` for the wiki authors and `apps` for the app developers.
+`authors` keeps the authors that at least one key of the network, from outside their own group, engaged with, and `authors --json` adds the ids of the events that prove each membership. `review` prints the same list as Markdown to read by hand: each author's name and articles, then who engaged and what they wrote, and at the end the authors that no key that counts engaged with. Both commands take `--list` to build another list by the same rule: `specs`, `themes`, `repos` for the git developers, `wiki` for the wiki authors and `apps` for the app developers.
 
-An author's own group is every key that reaches the network only through that author. Agate ties each engager to the authors it engaged with, across all lists, and calls the largest set of keys tied together the network. An engager counts for an author when it still belongs to the network once the author is taken out. So a key that engaged with no one else does not count, and keys that only engage with each other stay out together.
+The network starts from the seeds, `--seeds` to read them from another file than `seeds.txt`. Engagement carries trust one way, across all lists: a key belongs to the network when a key that already belongs to it engaged with its work. Engaging with someone's work costs nothing, so it brings no one in: a key that only comments, reacts or zaps counts for no one, however many authors it engaged with.
 
-`--list reporters` builds the reporters list. A report is confirmed when another key reports the same person, whatever the note or the reason. Reports cost nothing and anyone can repeat one, so they tie no one into the network: the key that confirms must belong to it already, through its engagement.
+An author's own group is every key that the seeds reach only through that author. An engager counts for an author when it still belongs to the network once the author is taken out. So keys that only engage with each other stay out together. No one counts for the only seed either, since all of the network is its own group: choose a few.
+
+`--list reporters` builds the reporters list. A report is confirmed when another key reports the same person, whatever the note or the reason. Reports cost nothing and anyone can repeat one, so they bring no one into the network: the key that confirms must belong to it already, as a seed or through the engagement its own work got.
 
 A git developer is someone who announced a repository that others work with: the people who only send patches belong to the lists of people who engage. An app is a software application event (`kind:32267`), not a NIP-89 handler (`kind:31990`): most of those announce a DVM or a short-lived service.
 
-Not done yet: the halo and the lists of people who engage. Two gaps remain: a second key that engages with a known author as well counts as coming from outside, and a key that repeats someone else's report is confirmed by it.
+Not done yet: the halo and the lists of people who engage. Until the halo is there, the people who only read count for no one, which leaves out the authors that only they engaged with. Two gaps remain: a key that got a single engagement from the network brings in every key it then engages with, and a key that repeats someone else's report is confirmed by it.
 
 ## Website
 
-`site/` is a static page to explore the lists: who is on each one, who engaged with their work, and a link to every event that proves it. Paste a key in its search box to see which lists it is on. The `site` command writes the data the page reads into `site/data`:
+`site/` is a static page to explore the lists: who is on each one, who engaged with their work, and a link to every event that proves it. Paste a key in its search box to see which lists it is on. The foot of the page names the seeds. The `site` command writes the data the page reads into `site/data`:
 
 ```sh
 cargo run --release -- site
@@ -93,7 +95,7 @@ cargo build --release
 sudo install target/release/agate /usr/local/bin/
 sudo useradd --system --home-dir /var/lib/agate --shell /usr/sbin/nologin agate
 sudo install -d -o agate -g agate /var/lib/agate
-sudo cp -r site /var/lib/agate/
+sudo cp -r site seeds.txt /var/lib/agate/
 sudo chown -R agate: /var/lib/agate/site
 sudo cp deploy/agate.service deploy/agate.timer /etc/systemd/system/
 sudo systemctl daemon-reload

@@ -1,0 +1,42 @@
+use std::io::ErrorKind;
+use std::path::Path;
+
+use anyhow::{Context, Result, bail};
+use nostr_sdk::prelude::*;
+
+/// The keys the network starts from: one npub or hex key per line, and `#` opens a comment.
+pub fn load(path: &Path) -> Result<Vec<PublicKey>> {
+    let how = "the network starts from keys you choose, write one npub per line";
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == ErrorKind::NotFound => bail!("{} is missing: {how}", path.display()),
+        Err(e) => return Err(e).with_context(|| format!("cannot read {}", path.display())),
+    };
+    let seeds = parse(&text).with_context(|| format!("in {}", path.display()))?;
+    if seeds.is_empty() {
+        bail!("{} names no key: {how}", path.display());
+    }
+    Ok(seeds)
+}
+
+fn parse(text: &str) -> Result<Vec<PublicKey>> {
+    text.lines()
+        .map(|line| line.split('#').next().unwrap_or_default().trim())
+        .filter(|key| !key.is_empty())
+        .map(|key| PublicKey::parse(key).with_context(|| format!("{key} is not a public key")))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_npub_and_hex_keys_around_comments() -> Result<()> {
+        let (ann, bob) = (Keys::generate().public_key(), Keys::generate().public_key());
+        let text = format!("# Seeds\n{}  # Ann\n\n{}\n", ann.to_bech32()?, bob.to_hex());
+        assert_eq!(parse(&text)?, [ann, bob]);
+        assert!(parse("npub1notakey").is_err());
+        Ok(())
+    }
+}

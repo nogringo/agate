@@ -261,13 +261,12 @@ pub async fn run(
         files::replace(state, &serde_json::to_vec(&covered)?)?;
     }
 
-    let indexes = Index::all(db).await?;
+    let indexes = Index::load(db).await?;
     let people: Vec<PublicKey> = indexes
         .iter()
         .flat_map(|index| &index.authors)
         .flat_map(|(pubkey, author)| {
-            let mut engagers = author.engagers();
-            engagers.append(&mut author.own_group());
+            let engagers = author.engagers();
             let author = (!engagers.is_empty()).then_some(*pubkey);
             engagers.into_iter().chain(author)
         })

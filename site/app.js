@@ -103,7 +103,7 @@ function member(list, keys, raw) {
     works,
     engagers,
     counts: ACTIONS.map((_, action) => engagers.filter((e) => e.actions.has(action)).length),
-    ownGroup: raw.own_group ?? 0,
+    uncounted: raw.uncounted ?? 0,
     latest: raw.engagement.at(-1)?.at ?? 0,
   };
   made.person.on.set(list.id, made);
@@ -186,7 +186,7 @@ function listView(list) {
   }
   const floor = data.min_engagers > 1 ? `at least ${fmt(data.min_engagers)} keys` : "at least one key";
   intro.append(
-    h("p", { class: "lede" }, `${fmt(members.length)} of ${fmt(data.candidates)} people who published ${list.a} have ${floor} ${list.counted ?? "from outside their own group engaging with their work"}.`),
+    h("p", { class: "lede" }, `${fmt(members.length)} of ${fmt(data.candidates)} people who published ${list.a} have ${floor} ${list.counted ?? "of the network, from outside their own group, engaging with their work"}.`),
   );
   if (!members.length) return [intro, h("p", { class: "notice" }, "No one is on this list yet.")];
 
@@ -371,7 +371,7 @@ function membership(made) {
           { class: "sum" },
           `${count(engagers.length, "other key", "other keys")} ${list.engaged ?? "engaged with"} ${fmt(engaged)} of ${count(made.workCount, list.work, list.works)}.`,
         ),
-        made.ownGroup > 0 && h("p", { class: "caption" }, `Not counted: ${count(made.ownGroup, "key", "keys")} ${list.aside ?? "from their own group"}.`),
+        made.uncounted > 0 && h("p", { class: "caption" }, `Not counted: ${count(made.uncounted, "key", "keys")} ${list.aside ?? "that are not part of the network, or only through them"}.`),
         h(
           "ul",
           { class: "legend" },
@@ -603,8 +603,13 @@ addEventListener("hashchange", () => render({ typing: document.activeElement ===
 
 if (await load()) {
   const built = Math.max(...LISTS.map((list) => list.data?.generated_at ?? 0));
+  const seeds = (LISTS.find((list) => list.data?.seeds)?.data.seeds ?? []).map((pubkey) => {
+    const npub = encode("npub", pubkey);
+    return h("a", { href: `#/key/${npub}` }, label(people.get(pubkey) ?? { npub }));
+  });
   foot.append(
     h("p", {}, "A key is either on a list or unknown, and unknown is not a no. Every membership rests on signed Nostr events: follow a proof link to read one."),
+    ...(seeds.length ? [h("p", {}, "The network is every key reached from ", seeds.flatMap((seed, i) => (i ? [", ", seed] : [seed])), " by following who engaged with whose work.")] : []),
     h("p", {}, "Built on ", day(built), " from events seen on Nostr relays."),
   );
   render();

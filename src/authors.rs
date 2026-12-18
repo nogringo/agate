@@ -18,8 +18,14 @@ struct Member {
     proofs: BTreeMap<&'static str, Vec<EventId>>,
 }
 
-pub async fn run(db: &NostrLmdb, list: List, min_engagers: usize, json: bool) -> Result<()> {
-    let index = Index::build(db, list).await?;
+pub async fn run(
+    db: &NostrLmdb,
+    list: List,
+    seeds: &[PublicKey],
+    min_engagers: usize,
+    json: bool,
+) -> Result<()> {
+    let index = Index::build(db, list, seeds).await?;
     let members = index.members(min_engagers);
 
     if json {

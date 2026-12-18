@@ -5,6 +5,7 @@ mod list;
 mod network;
 mod outbox;
 mod review;
+mod seeds;
 mod site;
 mod store;
 mod sync;
@@ -27,6 +28,10 @@ struct Cli {
     /// Local event store
     #[arg(long, global = true, default_value = "data/events")]
     db: PathBuf,
+
+    /// Keys the network starts from, one npub per line
+    #[arg(long, global = true, default_value = "seeds.txt")]
+    seeds: PathBuf,
 
     #[command(subcommand)]
     command: Command,
@@ -72,7 +77,7 @@ enum Command {
         #[arg(long, value_enum, default_value_t = List::Articles)]
         list: List,
 
-        /// Distinct keys that must count: from outside the author's own group, or for a reporter of the network
+        /// Distinct keys of the network that must count, from outside the author's own group
         #[arg(long, default_value_t = 1)]
         min_engagers: usize,
 
@@ -86,7 +91,7 @@ enum Command {
         #[arg(long, value_enum, default_value_t = List::Articles)]
         list: List,
 
-        /// Distinct keys that must count: from outside the author's own group, or for a reporter of the network
+        /// Distinct keys of the network that must count, from outside the author's own group
         #[arg(long, default_value_t = 1)]
         min_engagers: usize,
 
@@ -100,7 +105,7 @@ enum Command {
         #[arg(long, default_value = "site/data")]
         out: PathBuf,
 
-        /// Distinct keys that must count: from outside the author's own group, or for a reporter of the network
+        /// Distinct keys of the network that must count, from outside the author's own group
         #[arg(long, default_value_t = 1)]
         min_engagers: usize,
     },
@@ -139,12 +144,14 @@ async fn main() -> Result<()> {
             list,
             min_engagers,
             limit,
-        } => review::run(&db, list, min_engagers, limit).await,
+        } => review::run(&db, list, &seeds::load(&cli.seeds)?, min_engagers, limit).await,
         Command::Authors {
             list,
             min_engagers,
             json,
-        } => authors::run(&db, list, min_engagers, json).await,
-        Command::Site { out, min_engagers } => site::run(&db, min_engagers, &out).await,
+        } => authors::run(&db, list, &seeds::load(&cli.seeds)?, min_engagers, json).await,
+        Command::Site { out, min_engagers } => {
+            site::run(&db, &seeds::load(&cli.seeds)?, min_engagers, &out).await
+        }
     }
 }

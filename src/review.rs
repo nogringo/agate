@@ -17,10 +17,11 @@ const WORKS_SHOWN: usize = 10;
 pub async fn run(
     db: &NostrLmdb,
     list: List,
+    seeds: &[PublicKey],
     min_engagers: usize,
     limit: Option<usize>,
 ) -> Result<()> {
-    let index = Index::build(db, list).await?;
+    let index = Index::build(db, list, seeds).await?;
     let (title, plural) = (list.people(), list.plural());
     let mut members = index.members(min_engagers);
     let kept = members.len();
@@ -33,7 +34,7 @@ pub async fn run(
         .iter()
         .chain(&left_out)
         .flat_map(|(pubkey, author)| {
-            let engagers = author.engagers().into_iter().chain(author.own_group());
+            let engagers = author.engagers().into_iter().chain(author.uncounted());
             engagers.chain([**pubkey])
         })
         .collect();
@@ -78,7 +79,7 @@ pub async fn run(
                 names.link(pubkey)?,
                 author.engagers().len(),
                 list.set_aside(),
-                names.links(&author.own_group())?,
+                names.links(&author.uncounted())?,
             );
         }
     }
@@ -158,10 +159,10 @@ fn engagement(author: &Author, list: List, names: &Names) -> Result<()> {
     if !confirmers.is_empty() {
         println!("- Confirmed by: {}", names.links(&confirmers)?);
     }
-    let own_group = author.own_group();
-    if !own_group.is_empty() {
+    let uncounted = author.uncounted();
+    if !uncounted.is_empty() {
         let label = list.set_aside();
-        println!("- {label}, not counted: {}", names.links(&own_group)?);
+        println!("- {label}, not counted: {}", names.links(&uncounted)?);
     }
     Ok(())
 }
