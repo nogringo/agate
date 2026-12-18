@@ -1,0 +1,50 @@
+# Agate
+
+Agate produces lists of Nostr public keys you can trust. A relay, a push server, a Blossom server or a client downloads a list and decides on its own whether to let an event, a blob or a notification through.
+
+Agate is at an early stage: only a first draft of the article authors list exists.
+
+## Why
+
+A web of trust built from follows measures how close someone is to you, but apps use it to judge whether a stranger is legitimate. Filter with it and you miss the strangers worth hearing from: the first comment from someone implementing your spec, a mail from a new sender. Do not filter and you get the spam.
+
+Judging strangers needs a view of the whole network, which no client has, and indexing all of Nostr is too heavy. Agate looks only at the few actions spammers do not bother with.
+
+## Lists
+
+Each list gathers the keys behind one such action:
+
+- Article authors, spec authors and theme creators.
+- People who engage with articles, specs or themes: comments, reactions, zaps.
+- Reporters, the way in for the many people who only read.
+
+Spammers stay away from these actions, and their low volume shows it. Once a list is worth something they will come, so a key earns its place: people from outside its own group must engage with its work, or confirm its reports. Git developers, wiki authors and app developers come next.
+
+Around each list, a halo gathers the keys that several of its members follow, for the people who only post notes.
+
+## Proofs
+
+Every membership rests on signed events: the article, the comments of others, the confirmed reports. Anyone can check them with a few requests, so no one has to take Agate's word for it.
+
+## Using a list
+
+A list is small, so an app can download it and look keys up on its own side. A key is either on a list or unknown, and unknown is not a no: each app decides, for example a push server stays quiet and a comment shows collapsed.
+
+A Blossom admin who receives reports can trust the reporter instead of looking at the content.
+
+Agate does not replace a follow-based web of trust: keep yours for the home feed, and use Agate for the strangers who come to you.
+
+## Status
+
+The first step is the article authors list: build it, read it by hand, and measure how many legitimate comments a web of trust hides compared with Agate.
+
+A first draft of that list can be built today:
+
+```sh
+cargo run --release -- sync --days 30
+cargo run --release -- authors
+```
+
+`sync` downloads articles (`kind:30023`) and what others did with them into a local store: NIP-22 comments, `kind:1` notes that reference them, reactions and zap receipts. A zap counts for the key that signed the zap request inside the receipt. `authors` keeps the authors that at least one other key engaged with, and `authors --json` adds the ids of the events that prove each membership.
+
+Not done yet: reports, the halo, and the rule that engagement must come from outside the author's own group. For now any other key counts.
