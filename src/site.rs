@@ -6,8 +6,9 @@ use nostr_lmdb::NostrLmdb;
 use nostr_sdk::prelude::*;
 use serde::Serialize;
 
+use crate::exclusions::Exclusions;
 use crate::files;
-use crate::index::{ACTIONS, Author, Index};
+use crate::index::{ACTIONS, Author, Index, Rules};
 use crate::list::List;
 use crate::review::excerpt;
 
@@ -21,6 +22,7 @@ struct Data<'a> {
     generated_at: u64,
     /// The keys the network starts from.
     seeds: &'a [PublicKey],
+    exclusions: &'a Exclusions,
     min_engagers: usize,
     candidates: usize,
     works: usize,
@@ -73,15 +75,10 @@ struct Act {
     at: u64,
 }
 
-pub async fn run(
-    db: &NostrLmdb,
-    seeds: &[PublicKey],
-    min_engagers: usize,
-    out: &Path,
-) -> Result<()> {
+pub async fn run(db: &NostrLmdb, rules: &Rules, out: &Path) -> Result<()> {
     std::fs::create_dir_all(out)?;
-    for (list, index) in List::ALL.into_iter().zip(Index::all(db, seeds).await?) {
-        let members = index.members(min_engagers);
+    for (list, index) in List::ALL.into_iter().zip(Index::all(db, rules).await?) {
+        let members = index.members();
 
         let people: BTreeSet<PublicKey> = members
             .iter()
@@ -97,8 +94,9 @@ pub async fn run(
             list: list.id(),
             people: list.people(),
             generated_at: Timestamp::now().as_secs(),
-            seeds,
-            min_engagers,
+            seeds: &rules.seeds,
+            exclusions: &rules.exclusions,
+            min_engagers: rules.min_engagers,
             candidates: index.authors.len(),
             works: index.work_count(),
             events: list
@@ -224,7 +222,7 @@ mod tests {
         let path =
             std::env::temp_dir().join(format!("agate-test-{}", Keys::generate().public_key()));
         let db = NostrLmdb::open(&path).await?;
-        let [creator, fan, puppet] = std::array::from_fn(|_| Keys::generate());
+        let [creator, fan, puppet, spammer] = std::array::from_fn(|_| Keys::generate());
 
         let theme = EventBuilder::new(List::Themes.kind(), "")
             .tag(Tag::identifier("dusk"))
@@ -243,7 +241,15 @@ mod tests {
         }
 
         let out = path.join("site");
-        run(&db, &[fan.public_key()], 1, &out).await?;
+        let rules = Rules {
+            seeds: vec![fan.public_key()],
+            exclusions: Exclusions {
+                keys: [spammer.public_key()].into(),
+                ..Default::default()
+            },
+            min_engagers: 1,
+        };
+        run(&db, &rules, &out).await?;
         let themes: serde_json::Value =
             serde_json::from_slice(&std::fs::read(out.join("themes.json"))?)?;
         let key =
@@ -258,6 +264,10 @@ mod tests {
         assert_eq!(member["engagement"].as_array().unwrap().len(), 1);
         assert_eq!(member["uncounted"], 1);
         assert_eq!(themes["seeds"][0], fan.public_key().to_hex());
+        assert_eq!(
+            themes["exclusions"]["keys"][0],
+            spammer.public_key().to_hex()
+        );
         assert_eq!(
             member["shown"][act["work"].as_u64().unwrap() as usize]["title"],
             "Dusk"

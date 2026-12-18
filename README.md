@@ -18,13 +18,21 @@ Each list gathers the keys behind one such action:
 - People who engage with their work: comments, reactions, zaps, issues, patches.
 - Reporters, the way in for the many people who only read.
 
-Spammers stay away from these actions, and their low volume shows it. Once a list is worth something they will come, so a key earns its place: keys that already belong to the network, from outside its own group, must engage with its work, or confirm its reports.
+Spammers stay away from these actions, and their low volume shows it. Once a list is worth something they will come, so a key earns its place: two keys that already belong to the network, from outside its own group and independent of each other, must engage with its work, or confirm its reports.
 
 Around each list, a halo gathers the keys that several of its members follow, for the people who only post notes.
 
 ## Proofs
 
 Every membership rests on signed events: the article, the comments of others, the confirmed reports. The lists start from a few seed keys that are published with them, so anyone can check a membership with a few requests, back to a seed, and no one has to take Agate's word for it.
+
+## Exclusions
+
+No rule keeps out someone who pays for engagement. Checking every key at the door would bring back the problem Agate is there to solve: the stranger waits. So keys get on a list on their own, and a human only takes keys out.
+
+A key that is taken out leaves every list, with every key that the seeds reached only through it. A key that keeps bringing such keys in can stay on its list while its engagement stops counting: writing good articles and choosing well who to engage with are two different things.
+
+The exclusions are published with the seeds, so anyone can still build the lists again and check them.
 
 ## Using a list
 
@@ -63,21 +71,30 @@ A relay that refuses a request, goes silent or drops the connection is named in 
 
 `prune --days 400` deletes the works and the engagement older than that, which keeps the store from growing forever. The lists then rest on the last 400 days only, as they do after a first `sync --days 400`.
 
-`authors` keeps the authors that at least one key of the network, from outside their own group, engaged with, and `authors --json` adds the ids of the events that prove each membership. `review` prints the same list as Markdown to read by hand: each author's name and articles, then who engaged and what they wrote, and at the end the authors that no key that counts engaged with. Both commands take `--list` to build another list by the same rule: `specs`, `themes`, `repos` for the git developers, `wiki` for the wiki authors and `apps` for the app developers.
+`authors` keeps the authors that two independent keys of the network, from outside their own group, engaged with, and `authors --json` adds the ids of the events that prove each membership. `review` prints the same list as Markdown to read by hand: each author's name and articles, then who engaged and what they wrote, and at the end the authors left out because too few keys count, or too few independent ones. Both commands take `--list` to build another list by the same rule: `specs`, `themes`, `repos` for the git developers, `wiki` for the wiki authors and `apps` for the app developers.
 
 The network starts from the seeds, `--seeds` to read them from another file than `seeds.txt`. Engagement carries trust one way, across all lists: a key belongs to the network when a key that already belongs to it engaged with its work. Engaging with someone's work costs nothing, so it brings no one in: a key that only comments, reacts or zaps counts for no one, however many authors it engaged with.
 
-An author's own group is every key that the seeds reach only through that author. An engager counts for an author when it still belongs to the network once the author is taken out. So keys that only engage with each other stay out together. No one counts for the only seed either, since all of the network is its own group: choose a few.
+An author's own group is every key that the seeds reach only through that author. An engager counts for an author when it still belongs to the network once the author is taken out. So keys that only engage with each other stay out together. No one counts for the only seed either, since all of the network is its own group.
 
-`--list reporters` builds the reporters list. A report is confirmed when another key reports the same person, whatever the note or the reason. Reports cost nothing and anyone can repeat one, so they bring no one into the network: the key that confirms must belong to it already, as a seed or through the engagement its own work got.
+Two keys are independent when the seeds reach each of them by its own chain of engagement, and the two chains share no key and do not go through the author. A key that brought ten others into the network can engage through all of them: they still count as one, so no key puts someone on a list on its own. `--min-engagers` sets how many independent keys an author needs, 2 unless you say otherwise, and `--min-engagers 1` only asks for one key that counts. Two chains start from two seeds, and a seed needs two other seeds to be on a list itself: choose at least three.
+
+`exclusions.txt`, `--exclusions` to read another file, holds what you decided by hand, one key per line like the seeds. A key alone is taken out: it leaves every list and counts for no one, and the keys that the seeds reached only through it go with it. A key followed by the word `engagement` keeps its place, but its engagement counts for no one. Without the file, nothing is excluded.
+
+```
+npub1... # spam, taken out with what it brought in
+npub1... engagement # stays listed, but keeps bringing spammers in
+```
+
+`--list reporters` builds the reporters list. A report is confirmed when another key reports the same person, whatever the note or the reason, and a reporter needs two independent keys to confirm its reports. Reports cost nothing and anyone can repeat one, so they bring no one into the network: the key that confirms must belong to it already, as a seed or through the engagement its own work got.
 
 A git developer is someone who announced a repository that others work with: the people who only send patches belong to the lists of people who engage. An app is a software application event (`kind:32267`), not a NIP-89 handler (`kind:31990`): most of those announce a DVM or a short-lived service.
 
-Not done yet: the halo and the lists of people who engage. Until the halo is there, the people who only read count for no one, which leaves out the authors that only they engaged with. Two gaps remain: a key that got a single engagement from the network brings in every key it then engages with, and a key that repeats someone else's report is confirmed by it.
+Not done yet: the halo and the lists of people who engage. Until the halo is there, the people who only read count for no one, which leaves out the authors that only they engaged with. Gaps remain. Two keys that each got a single engagement, from two parts of the network, bring in together every key they both engage with, which takes an exclusion to undo. A key that repeats the reports of two others is confirmed by them. Any engagement but a `-` reaction counts, a comment that calls the work spam included, and so does an answer to someone else in the comments under a work. An engagement that was deleted still counts, since `sync` does not download deletions.
 
 ## Website
 
-`site/` is a static page to explore the lists: who is on each one, who engaged with their work, and a link to every event that proves it. Paste a key in its search box to see which lists it is on. The foot of the page names the seeds. The `site` command writes the data the page reads into `site/data`:
+`site/` is a static page to explore the lists: who is on each one, who engaged with their work, and a link to every event that proves it. Paste a key in its search box to see which lists it is on. The foot of the page names the seeds and the exclusions. The `site` command writes the data the page reads into `site/data`:
 
 ```sh
 cargo run --release -- site
@@ -109,3 +126,5 @@ sudo systemctl enable --now agate.timer
 ```
 
 A sync that fails shows in `systemctl status agate` and in `journalctl -u agate`, and the page keeps the lists of the last one that worked. For the web server, put your domain in `deploy/Caddyfile` and give it to Caddy.
+
+Exclusions go in `/var/lib/agate/exclusions.txt`, and the next run of the timer applies them.

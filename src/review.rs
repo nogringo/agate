@@ -6,7 +6,7 @@ use nostr_sdk::prelude::*;
 
 use crate::index::{
     ACTORS, Author, COMMENT, CONFIRMATION, Engagement, ISSUE, Index, PATCH, PULL_REQUEST, REACTION,
-    REPLY, ZAP,
+    REPLY, Rules, ZAP,
 };
 use crate::list::List;
 
@@ -14,19 +14,13 @@ const VIEWER: &str = "https://njump.me";
 const EXCERPT_CHARS: usize = 280;
 const WORKS_SHOWN: usize = 10;
 
-pub async fn run(
-    db: &NostrLmdb,
-    list: List,
-    seeds: &[PublicKey],
-    min_engagers: usize,
-    limit: Option<usize>,
-) -> Result<()> {
-    let index = Index::build(db, list, seeds).await?;
+pub async fn run(db: &NostrLmdb, list: List, rules: &Rules, limit: Option<usize>) -> Result<()> {
+    let index = Index::build(db, list, rules).await?;
     let (title, plural) = (list.people(), list.plural());
-    let mut members = index.members(min_engagers);
+    let mut members = index.members();
     let kept = members.len();
     members.truncate(limit.unwrap_or(usize::MAX));
-    let mut left_out = index.left_out(min_engagers);
+    let mut left_out = index.left_out();
     let set_aside = left_out.len();
     left_out.truncate(limit.unwrap_or(usize::MAX));
 
@@ -42,9 +36,9 @@ pub async fn run(
 
     println!("# {}\n", capitalized(title));
     println!(
-        "{kept} of {} {title} have at least {min_engagers} key {}. Showing {}.",
+        "{kept} of {} {title} have at least {}. Showing {}.",
         index.authors.len(),
-        list.counted(),
+        list.counted(rules.min_engagers),
         members.len(),
     );
     if names.known.is_empty() {
@@ -70,16 +64,20 @@ pub async fn run(
     if !left_out.is_empty() {
         println!("\n## Left out\n");
         println!(
-            "{set_aside} {title} would be kept if every key counted. Showing {}.\n",
+            "{set_aside} {title} would be kept if every key counted, each on its own. Showing {}.\n",
             left_out.len(),
         );
         for (pubkey, author) in &left_out {
+            let uncounted = author.uncounted();
+            let uncounted = match uncounted.is_empty() {
+                true => String::new(),
+                false => format!(" {}: {}", list.set_aside(), names.links(&uncounted)?),
+            };
             println!(
-                "- {}, {} counted. {}: {}",
+                "- {}, {} counted, {} independent.{uncounted}",
                 names.link(pubkey)?,
                 author.engagers().len(),
-                list.set_aside(),
-                names.links(&author.uncounted())?,
+                author.independent,
             );
         }
     }

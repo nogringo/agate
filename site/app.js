@@ -34,6 +34,9 @@ const foot = document.getElementById("foot");
 const input = document.getElementById("q");
 
 const people = new Map();
+// What was decided by hand: keys taken out, and keys whose engagement no longer counts.
+const excluded = new Set();
+const unheardKeys = new Set();
 const numbers = new Intl.NumberFormat("en");
 const dates = new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "short", year: "numeric" });
 
@@ -130,6 +133,8 @@ async function load() {
     const keys = data.keys.map(person);
     list.members = data.members.map((raw) => member(list, keys, raw));
     list.state = { min: data.min_engagers, sort: "keys", actions: new Set(), limit: PAGE };
+    for (const key of data.exclusions?.keys ?? []) excluded.add(key);
+    for (const key of data.exclusions?.engagement ?? []) unheardKeys.add(key);
   });
   return files.some(Boolean);
 }
@@ -184,7 +189,7 @@ function listView(list) {
   if (!data) {
     return [intro, h("p", { class: "notice" }, "The data for this list is missing. Run ", h("code", {}, "agate site"), " to build it.")];
   }
-  const floor = data.min_engagers > 1 ? `at least ${fmt(data.min_engagers)} keys` : "at least one key";
+  const floor = data.min_engagers > 1 ? `at least ${fmt(data.min_engagers)} independent keys` : "at least one key";
   intro.append(
     h("p", { class: "lede" }, `${fmt(members.length)} of ${fmt(data.candidates)} people who published ${list.a} have ${floor} ${list.counted ?? "of the network, from outside their own group, engaging with their work"}.`),
   );
@@ -443,8 +448,10 @@ function given(who) {
 
 function verdict(who) {
   const on = [...who.on.values()];
-  if (on.length === 1) return `On the ${on[0].list.title.toLowerCase()} list.`;
-  if (on.length) return `On ${on.length} lists: ${sentence(on.map((made) => made.list.title.toLowerCase()))}.`;
+  const unheard = unheardKeys.has(who.pubkey) ? " Its engagement was set aside by hand: it counts for no one." : "";
+  if (on.length === 1) return `On the ${on[0].list.title.toLowerCase()} list.${unheard}`;
+  if (on.length) return `On ${on.length} lists: ${sentence(on.map((made) => made.list.title.toLowerCase()))}.${unheard}`;
+  if (excluded.has(who.pubkey)) return "Taken out by hand. This key is on no list, and its engagement counts for no one.";
   if (who.gave.length) {
     return `Not on a list. This key is here because it engaged with ${count(who.gave.length, "person", "people")} who are. Unknown is not a no.`;
   }
@@ -603,13 +610,19 @@ addEventListener("hashchange", () => render({ typing: document.activeElement ===
 
 if (await load()) {
   const built = Math.max(...LISTS.map((list) => list.data?.generated_at ?? 0));
-  const seeds = (LISTS.find((list) => list.data?.seeds)?.data.seeds ?? []).map((pubkey) => {
+  const link = (pubkey) => {
     const npub = encode("npub", pubkey);
     return h("a", { href: `#/key/${npub}` }, label(people.get(pubkey) ?? { npub }));
-  });
+  };
+  const links = (keys) => [...keys].map(link).flatMap((key, i) => (i ? [", ", key] : [key]));
+  const data = LISTS.find((list) => list.data?.seeds)?.data;
+  const seeds = data?.seeds ?? [];
+  const independent = data?.min_engagers > 1 ? ` A key gets on a list through ${fmt(data.min_engagers)} chains of engagement that share no key, so that no key brings another one in on its own.` : "";
   foot.append(
     h("p", {}, "A key is either on a list or unknown, and unknown is not a no. Every membership rests on signed Nostr events: follow a proof link to read one."),
-    ...(seeds.length ? [h("p", {}, "The network is every key reached from ", seeds.flatMap((seed, i) => (i ? [", ", seed] : [seed])), " by following who engaged with whose work.")] : []),
+    ...(seeds.length ? [h("p", {}, "The network is every key reached from ", links(seeds), ` by following who engaged with whose work.${independent}`)] : []),
+    ...(excluded.size ? [h("p", {}, "Taken out by hand, with what only they brought in: ", links(excluded), ".")] : []),
+    ...(unheardKeys.size ? [h("p", {}, "Still listed, but their engagement was set aside by hand: ", links(unheardKeys), ".")] : []),
     h("p", {}, "Built on ", day(built), " from events seen on Nostr relays."),
   );
   render();

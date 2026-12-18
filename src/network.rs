@@ -1,149 +1,236 @@
-use std::collections::{BTreeSet, HashMap};
-use std::ops::Range;
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeSet, HashMap, VecDeque};
 
 use nostr_sdk::prelude::*;
 
+use crate::exclusions::Exclusions;
+
 /// Who engaged with whose work, across every list. Engagement carries trust one way, from
-/// the key that engages to the author: the network is every key the seeds reach that way,
-/// and an author's own group is what they reach only through that author.
+/// the key that engages to the author: the network is every key the seeds reach that way.
 pub struct Network {
+    /// Only the keys of the network.
     positions: HashMap<PublicKey, usize>,
     graph: Graph,
+    /// Keys whose engagement counts for no one, wherever they stand.
+    unheard: BTreeSet<PublicKey>,
+}
+
+/// What the keys that engaged with an author are worth.
+#[derive(Default)]
+pub struct Support {
+    /// The engagers that the seeds still reach once the author is taken out.
+    pub counted: BTreeSet<PublicKey>,
+    /// How many of them the seeds reach by chains of engagement that share no key, counted
+    /// up to what was asked for.
+    pub independent: usize,
 }
 
 impl Network {
     /// Each tie names the key that engaged, then the author of the work.
-    pub fn new(seeds: &[PublicKey], ties: impl IntoIterator<Item = [PublicKey; 2]>) -> Self {
-        let mut positions = HashMap::new();
-        let mut position = |key: PublicKey| {
-            let next = positions.len();
-            *positions.entry(key).or_insert(next)
-        };
-        let seeds: Vec<usize> = seeds.iter().copied().map(&mut position).collect();
-        let ties: Vec<[usize; 2]> = ties.into_iter().map(|tie| tie.map(&mut position)).collect();
-
-        let mut engaged_with = vec![BTreeSet::new(); positions.len()];
-        for [engager, author] in ties {
-            engaged_with[engager].insert(author);
-        }
-        let engaged_with: Vec<Vec<usize>> = engaged_with
-            .into_iter()
-            .map(|authors| authors.into_iter().collect())
+    pub fn new(
+        seeds: &[PublicKey],
+        ties: impl IntoIterator<Item = [PublicKey; 2]>,
+        exclusions: &Exclusions,
+    ) -> Self {
+        let unheard: BTreeSet<PublicKey> = exclusions
+            .keys
+            .union(&exclusions.engagement)
+            .copied()
             .collect();
+        let mut engaged_with: HashMap<PublicKey, BTreeSet<PublicKey>> = HashMap::new();
+        for [engager, author] in ties {
+            if !unheard.contains(&engager) && !exclusions.keys.contains(&author) {
+                engaged_with.entry(engager).or_default().insert(author);
+            }
+        }
 
+        let seeds = seeds.iter().filter(|seed| !exclusions.keys.contains(seed));
+        let seeds: BTreeSet<PublicKey> = seeds.copied().collect();
+        let mut positions = HashMap::new();
+        let mut keys = Vec::new();
+        let mut todo: Vec<PublicKey> = seeds.iter().copied().collect();
+        while let Some(key) = todo.pop() {
+            if let Entry::Vacant(position) = positions.entry(key) {
+                position.insert(keys.len());
+                keys.push(key);
+                todo.extend(engaged_with.get(&key).into_iter().flatten());
+            }
+        }
+
+        let authors = |key| engaged_with.get(key).into_iter().flatten();
+        let graph = Graph {
+            next: keys
+                .iter()
+                .map(|key| authors(key).map(|author| positions[author]).collect())
+                .collect(),
+            seeds: seeds.iter().map(|seed| positions[seed]).collect(),
+        };
         Self {
             positions,
-            graph: Graph::new(&engaged_with, &seeds),
+            graph,
+            unheard,
         }
     }
 
-    /// Whether the seeds still reach `engager` once `author` is taken out.
-    pub fn outside(&self, author: &PublicKey, engager: &PublicKey) -> bool {
-        match (self.positions.get(author), self.positions.get(engager)) {
-            (Some(&author), Some(&engager)) => self.graph.outside(author, engager),
-            (None, Some(&engager)) => self.graph.in_network(engager),
-            _ => false,
+    /// Sorts the keys that engaged with `author`, and counts up to `most` independent ones.
+    pub fn support(
+        &self,
+        author: &PublicKey,
+        engagers: &BTreeSet<PublicKey>,
+        most: usize,
+    ) -> Support {
+        let heard: Vec<(PublicKey, usize)> = engagers
+            .iter()
+            .filter(|key| !self.unheard.contains(key))
+            .filter_map(|key| Some((*key, *self.positions.get(key)?)))
+            .collect();
+        if heard.is_empty() {
+            return Support::default();
+        }
+
+        let without = self.positions.get(author).copied().unwrap_or(NONE);
+        let reached = self.graph.reached(without);
+        let mut ends = vec![false; reached.len()];
+        let mut counted = BTreeSet::new();
+        for (key, at) in heard {
+            if reached[at] {
+                ends[at] = true;
+                counted.insert(key);
+            }
+        }
+        Support {
+            counted,
+            independent: self.graph.independent(without, &ends, most),
         }
     }
 }
 
+const NONE: usize = usize::MAX;
+/// In place of a key, on a chain: the seeds' side before its first key, the author's side
+/// after its last.
+const START: usize = usize::MAX - 1;
+const END: usize = usize::MAX - 2;
+
 struct Graph {
-    /// Per node, itself and what the seeds reach only through it, as a range of places in
-    /// a walk of the network. Empty for a node the seeds do not reach.
-    own: Vec<Range<usize>>,
+    /// Per key, the authors whose work it engaged with.
+    next: Vec<Vec<usize>>,
+    seeds: Vec<usize>,
 }
 
 impl Graph {
-    fn new(next: &[Vec<usize>], seeds: &[usize]) -> Self {
-        const UNSET: usize = usize::MAX;
-        let count = next.len();
-        // A node above the seeds, so that the network is all that one node reaches.
-        let root = count;
-        let next = |node: usize| match node == root {
-            true => seeds,
-            false => next[node].as_slice(),
-        };
+    /// The keys that the seeds reach without going through `without`.
+    fn reached(&self, without: usize) -> Vec<bool> {
+        let mut reached = vec![false; self.next.len()];
+        let mut todo = self.seeds.clone();
+        while let Some(key) = todo.pop() {
+            if key != without && !std::mem::replace(&mut reached[key], true) {
+                todo.extend(&self.next[key]);
+            }
+        }
+        reached
+    }
 
-        let mut left = vec![UNSET; count + 1];
-        let mut walk = Vec::new();
-        let mut seen = vec![false; count + 1];
-        seen[root] = true;
-        let mut path = vec![(root, 0)];
-        while let Some((node, at)) = path.last_mut() {
-            let node = *node;
-            if let Some(&to) = next(node).get(*at) {
-                *at += 1;
-                if !seen[to] {
-                    seen[to] = true;
-                    path.push((to, 0));
+    /// How many chains of engagement go from the seeds to a key of `ends` each, without
+    /// sharing a key or going through `without`, counted up to `most`. By Menger's theorem
+    /// it is also how many keys must be taken out to cut the seeds from all of `ends`.
+    fn independent(&self, without: usize, ends: &[bool], most: usize) -> usize {
+        let mut chains = Chains {
+            graph: self,
+            without,
+            before: vec![NONE; self.next.len()],
+            after: vec![NONE; self.next.len()],
+        };
+        let mut found = 0;
+        while found < most && chains.grow(ends) {
+            found += 1;
+        }
+        found
+    }
+}
+
+/// Chains that share no key, grown one at a time: a maximum flow where one unit goes
+/// through each key (Ford and Fulkerson).
+struct Chains<'a> {
+    graph: &'a Graph,
+    without: usize,
+    /// Per key on a chain, the key that comes before it and the one that comes after.
+    before: Vec<usize>,
+    after: Vec<usize>,
+}
+
+impl Chains<'_> {
+    /// Finds one more chain, rerouting the others where it has to.
+    fn grow(&mut self, ends: &[bool]) -> bool {
+        let count = self.graph.next.len();
+        // The search goes through two places per key: arriving at it, then leaving it.
+        let (arriving, leaving) = (|key: usize| 2 * key, |key: usize| 2 * key + 1);
+        let seeds = 2 * count;
+        let mut from = vec![NONE; 2 * count];
+        let mut todo = VecDeque::new();
+        for &seed in &self.graph.seeds {
+            let free = seed != self.without && self.before[seed] != START;
+            if free && from[arriving(seed)] == NONE {
+                from[arriving(seed)] = seeds;
+                todo.push_back(arriving(seed));
+            }
+        }
+
+        let mut last = NONE;
+        while let Some(place) = todo.pop_front() {
+            let key = place / 2;
+            let mut go = |to: usize| {
+                if from[to] == NONE {
+                    from[to] = place;
+                    todo.push_back(to);
+                }
+            };
+            if place == arriving(key) {
+                match self.before[key] {
+                    NONE => go(leaving(key)),
+                    START => {}
+                    // The key is on a chain already: this one can only take its place there.
+                    taken_from => go(leaving(taken_from)),
                 }
                 continue;
             }
-            path.pop();
-            left[node] = walk.len();
-            walk.push(node);
-        }
-        let mut previous = vec![Vec::new(); count + 1];
-        for &node in &walk {
-            for &to in next(node) {
-                previous[to].push(node);
+            if ends[key] && self.after[key] != END {
+                last = place;
+                break;
             }
-        }
-
-        // Cooper, Harvey and Kennedy, "A Simple, Fast Dominance Algorithm": `above` ends as
-        // the closest node that every path from the seeds goes through.
-        let mut above = vec![UNSET; count + 1];
-        above[root] = root;
-        let mut changed = true;
-        while changed {
-            changed = false;
-            for &node in walk.iter().rev().skip(1) {
-                let mut placed = previous[node].iter().filter(|from| above[**from] != UNSET);
-                let first = *placed.next().expect("the walk came from a placed node");
-                let closest = placed.fold(first, |mut a, &(mut b)| {
-                    while a != b {
-                        while left[a] < left[b] {
-                            a = above[a];
-                        }
-                        while left[b] < left[a] {
-                            b = above[b];
-                        }
-                    }
-                    a
-                });
-                if above[node] != closest {
-                    above[node] = closest;
-                    changed = true;
+            for &to in &self.graph.next[key] {
+                if to != self.without && self.before[to] != key {
+                    go(arriving(to));
                 }
             }
+            if self.before[key] != NONE {
+                go(arriving(key));
+            }
+        }
+        if last == NONE {
+            return false;
         }
 
-        // A node is left after all that hangs below it, and before the node above it.
-        let mut size = vec![1; count + 1];
-        for &node in walk.iter().take(walk.len() - 1) {
-            size[above[node]] += size[node];
+        let mut path = vec![last];
+        while from[path[path.len() - 1]] != seeds {
+            path.push(from[path[path.len() - 1]]);
         }
-        let mut own = vec![0..0; count + 1];
-        let mut free = vec![0; count + 1];
-        own[root] = 0..size[root];
-        free[root] = 1;
-        for &node in walk.iter().rev().skip(1) {
-            let start = free[above[node]];
-            free[above[node]] += size[node];
-            free[node] = start + 1;
-            own[node] = start..start + size[node];
+        path.reverse();
+        let ties = |forward: bool| {
+            let steps = path.windows(2).map(|step| (step[0], step[1]));
+            steps.filter(move |(a, b)| a / 2 != b / 2 && (a % 2 == 1) == forward)
+        };
+        // A key that changes chain loses its old neighbours before it gets the new ones.
+        for (arrived, left) in ties(false) {
+            self.before[arrived / 2] = NONE;
+            self.after[left / 2] = NONE;
         }
-        own.truncate(count);
-
-        Self { own }
-    }
-
-    fn in_network(&self, node: usize) -> bool {
-        !self.own[node].is_empty()
-    }
-
-    fn outside(&self, node: usize, other: usize) -> bool {
-        self.in_network(other) && !self.own[node].contains(&self.own[other].start)
+        self.before[path[0] / 2] = START;
+        for (left, arrived) in ties(true) {
+            self.after[left / 2] = arrived / 2;
+            self.before[arrived / 2] = left / 2;
+        }
+        self.after[last / 2] = END;
+        true
     }
 }
 
@@ -151,34 +238,60 @@ impl Graph {
 mod tests {
     use super::*;
 
-    fn graph(count: usize, seeds: &[usize], ties: &[[usize; 2]]) -> (Vec<Vec<usize>>, Graph) {
+    fn graph(count: usize, seeds: &[usize], ties: &[[usize; 2]]) -> Graph {
         let mut next = vec![BTreeSet::new(); count];
         for &[engager, author] in ties {
             next[engager].insert(author);
         }
-        let next: Vec<Vec<usize>> = next
-            .into_iter()
-            .map(|nodes| nodes.into_iter().collect())
-            .collect();
-        let graph = Graph::new(&next, seeds);
-        (next, graph)
+        Graph {
+            next: next
+                .into_iter()
+                .map(|nodes| nodes.into_iter().collect())
+                .collect(),
+            seeds: seeds.to_vec(),
+        }
     }
 
-    /// The definition, spelled out: remove `node`, and see whether the seeds reach `other`.
-    fn outside_by_definition(
-        next: &[Vec<usize>],
-        seeds: &[usize],
-        node: usize,
-        other: usize,
-    ) -> bool {
-        let mut reached = vec![false; next.len()];
-        let mut todo: Vec<usize> = seeds.iter().copied().filter(|seed| *seed != node).collect();
-        while let Some(at) = todo.pop() {
-            if !std::mem::replace(&mut reached[at], true) {
-                todo.extend(next[at].iter().filter(|to| **to != node));
+    /// The keys that engaged with `author`, as `Network::support` marks the ones that count.
+    fn ends(graph: &Graph, author: usize) -> Vec<bool> {
+        let reached = graph.reached(author);
+        (0..graph.next.len())
+            .map(|key| reached[key] && graph.next[key].contains(&author))
+            .collect()
+    }
+
+    fn independent(graph: &Graph, author: usize, most: usize) -> usize {
+        graph.independent(author, &ends(graph, author), most)
+    }
+
+    /// The definition, spelled out: how many keys to take out, on top of the author, before
+    /// the seeds reach none of the keys that engaged with it. Counted up to 3.
+    fn cut_by_definition(graph: &Graph, author: usize) -> usize {
+        let count = graph.next.len();
+        let ends = ends(graph, author);
+        let cut_off = |removed: &[usize]| {
+            let mut reached = vec![false; count];
+            let mut todo = graph.seeds.clone();
+            while let Some(at) = todo.pop() {
+                if at != author
+                    && !removed.contains(&at)
+                    && !std::mem::replace(&mut reached[at], true)
+                {
+                    todo.extend(&graph.next[at]);
+                }
             }
+            (0..count).all(|key| !(ends[key] && reached[key]))
+        };
+        if cut_off(&[]) {
+            return 0;
         }
-        reached[other]
+        if (0..count).any(|a| cut_off(&[a])) {
+            return 1;
+        }
+        if (0..count).any(|a| (0..a).any(|b| cut_off(&[a, b]))) {
+            return 2;
+        }
+        3
     }
 
     #[test]
@@ -189,27 +302,53 @@ mod tests {
         let network = [[0, 1], [0, 2], [1, 3], [2, 3], [3, 4], [4, 3]];
         let puppet = [[5, 1], [5, 6]];
         let closed = [[7, 8], [8, 7]];
-        let (_, graph) = graph(9, &[0], &[network.as_slice(), &puppet, &closed].concat());
+        let graph = graph(9, &[0], &[network.as_slice(), &puppet, &closed].concat());
 
-        assert!(graph.outside(1, 0));
-        assert!(graph.outside(3, 1));
-        assert!(graph.outside(3, 2));
-        assert!(graph.outside(4, 3));
-        // 3 alone holds 4 to the network: for 3 it is its own group.
-        assert!(!graph.outside(3, 4));
+        assert_eq!(independent(&graph, 1, 2), 1);
+        // 1 and 2 both count for 3, but every chain to them starts at the only seed.
+        assert_eq!(
+            ends(&graph, 3),
+            [false, true, true, false, false, false, false, false, false]
+        );
+        assert_eq!(independent(&graph, 3, 2), 1);
+        assert_eq!(independent(&graph, 4, 2), 1);
         // Engaging with 1 did not bring 5 into the network, so it brings no one in.
-        assert!(!graph.in_network(5));
-        assert!(!graph.outside(6, 5));
-        assert!(!graph.outside(1, 5));
-        assert!(!graph.outside(7, 8));
+        assert!(!graph.reached(NONE)[5]);
+        assert_eq!(independent(&graph, 6, 2), 0);
+        assert_eq!(independent(&graph, 7, 2), 0);
     }
 
     #[test]
-    fn counts_no_one_for_the_only_seed() {
-        let (_, alone) = graph(2, &[0], &[[0, 1], [1, 0]]);
-        assert!(!alone.outside(0, 1));
-        let (_, both) = graph(3, &[0, 2], &[[0, 1], [1, 0], [2, 1]]);
-        assert!(both.outside(0, 1));
+    fn counts_as_one_the_keys_that_hang_on_the_same_key() {
+        // 0 and 1 are the seeds, and both engaged with 2. Only 2 engaged with 3 and 4,
+        // who both engaged with 5. 0 and 3 engaged with 6.
+        let ties = [
+            [0, 2],
+            [1, 2],
+            [2, 3],
+            [2, 4],
+            [3, 5],
+            [4, 5],
+            [0, 6],
+            [3, 6],
+        ];
+        let graph = graph(7, &[0, 1], &ties);
+
+        assert_eq!(independent(&graph, 2, 3), 2);
+        assert_eq!(independent(&graph, 5, 2), 1);
+        // One chain is the seed 0 alone, the other goes from the seed 1 through 2 and 3.
+        assert_eq!(independent(&graph, 6, 2), 2);
+    }
+
+    #[test]
+    fn reroutes_a_chain_that_stands_in_the_way_of_a_second_one() {
+        // The seed 0 engaged with 2 and 3, the seed 1 only with 2. 2 engaged with 4 and 3
+        // with 5, who both engaged with 6. The first chain found goes through 0, 2 and 4,
+        // which leaves the seed 1 no way to 6 until that chain moves to 3 and 5.
+        let ties = [[0, 2], [0, 3], [1, 2], [2, 4], [3, 5], [4, 6], [5, 6]];
+        let graph = graph(7, &[0, 1], &ties);
+        assert_eq!(independent(&graph, 6, 1), 1);
+        assert_eq!(independent(&graph, 6, 3), 2);
     }
 
     #[test]
@@ -222,23 +361,64 @@ mod tests {
             (seed >> 33) as usize % below
         };
 
-        for _ in 0..2000 {
-            let count = 2 + random(12);
-            let seeds: Vec<usize> = (0..random(4)).map(|_| random(count)).collect();
-            let ties: Vec<[usize; 2]> = (0..random(3 * count))
+        for _ in 0..3000 {
+            let count = 2 + random(10);
+            let mut seeds: Vec<usize> = (0..random(4)).map(|_| random(count)).collect();
+            seeds.sort();
+            seeds.dedup();
+            let ties: Vec<[usize; 2]> = (0..random(4 * count))
                 .map(|_| [random(count), random(count)])
                 .filter(|[a, b]| a != b)
                 .collect();
-            let (next, graph) = graph(count, &seeds, &ties);
-            for node in 0..count {
-                for other in (0..count).filter(|other| *other != node) {
-                    assert_eq!(
-                        graph.outside(node, other),
-                        outside_by_definition(&next, &seeds, node, other),
-                        "{node} and {other} with seeds {seeds:?} in {ties:?}"
-                    );
-                }
+            let graph = graph(count, &seeds, &ties);
+            for author in 0..count {
+                assert_eq!(
+                    independent(&graph, author, 3),
+                    cut_by_definition(&graph, author),
+                    "{author} with seeds {seeds:?} in {ties:?}"
+                );
             }
         }
+    }
+
+    #[test]
+    fn takes_out_an_excluded_key_with_all_that_hangs_on_it() {
+        let [seed, other_seed, ann, bob, seller, bought] =
+            std::array::from_fn(|_| Keys::generate().public_key());
+        let ties = [
+            [seed, ann],
+            [other_seed, ann],
+            [seed, seller],
+            [other_seed, seller],
+            [ann, bob],
+            [seller, bob],
+            [seller, bought],
+        ];
+        let engagers = |author: PublicKey| -> BTreeSet<PublicKey> {
+            let engaged = ties.iter().filter(|tie| tie[1] == author);
+            engaged.map(|tie| tie[0]).collect()
+        };
+        let support = |exclusions: &Exclusions, author: PublicKey| {
+            let network = Network::new(&[seed, other_seed], ties, exclusions);
+            network.support(&author, &engagers(author), 2)
+        };
+
+        let none = Exclusions::default();
+        assert_eq!(support(&none, bob).independent, 2);
+        assert_eq!(support(&none, bought).counted, BTreeSet::from([seller]));
+
+        // The seller keeps the two seeds behind it, and no longer counts for anyone.
+        let mut unheard = Exclusions::default();
+        unheard.engagement.insert(seller);
+        assert_eq!(support(&unheard, seller).independent, 2);
+        assert_eq!(support(&unheard, bob).counted, BTreeSet::from([ann]));
+        assert_eq!(support(&unheard, bob).independent, 1);
+        assert!(support(&unheard, bought).counted.is_empty());
+
+        let mut out = Exclusions::default();
+        out.keys.insert(ann);
+        assert_eq!(support(&out, bob).counted, BTreeSet::from([seller]));
+        out.keys.insert(seed);
+        assert_eq!(support(&out, seller).independent, 1);
     }
 }

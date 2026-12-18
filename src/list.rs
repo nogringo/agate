@@ -86,12 +86,17 @@ impl List {
         }
     }
 
-    /// The keys that count, as in "at least 1 key of the network confirming their reports".
-    pub fn counted(self) -> String {
+    /// The keys that count, as in "at least 2 independent keys of the network confirming
+    /// their reports".
+    pub fn counted(self, min_engagers: usize) -> String {
+        let keys = match min_engagers {
+            1 => "1 key".to_owned(),
+            n => format!("{n} independent keys"),
+        };
         match self {
-            List::Reporters => "of the network confirming their reports".to_owned(),
+            List::Reporters => format!("{keys} of the network confirming their reports"),
             _ => format!(
-                "of the network, from outside their own group, engaging with their {}",
+                "{keys} of the network, from outside their own group, engaging with their {}",
                 self.plural()
             ),
         }

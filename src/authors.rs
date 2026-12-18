@@ -5,7 +5,7 @@ use nostr_lmdb::NostrLmdb;
 use nostr_sdk::prelude::*;
 use serde::Serialize;
 
-use crate::index::{ACTIONS, ACTORS, Index};
+use crate::index::{ACTIONS, ACTORS, Index, Rules};
 use crate::list::List;
 
 #[derive(Serialize)]
@@ -18,15 +18,9 @@ struct Member {
     proofs: BTreeMap<&'static str, Vec<EventId>>,
 }
 
-pub async fn run(
-    db: &NostrLmdb,
-    list: List,
-    seeds: &[PublicKey],
-    min_engagers: usize,
-    json: bool,
-) -> Result<()> {
-    let index = Index::build(db, list, seeds).await?;
-    let members = index.members(min_engagers);
+pub async fn run(db: &NostrLmdb, list: List, rules: &Rules, json: bool) -> Result<()> {
+    let index = Index::build(db, list, rules).await?;
+    let members = index.members();
 
     if json {
         let members = members
@@ -79,11 +73,11 @@ pub async fn run(
         .iter()
         .map(|action| format!("{} {}", index.events[*action], ACTIONS[*action]));
     eprintln!(
-        "{} of {} {} kept, {} left out with too few keys that count ({} {}, {})",
+        "{} of {} {} kept, {} left out with too few independent keys that count ({} {}, {})",
         members.len(),
         index.authors.len(),
         list.people(),
-        index.left_out(min_engagers).len(),
+        index.left_out().len(),
         index.work_count(),
         list.plural(),
         events.collect::<Vec<_>>().join(", "),

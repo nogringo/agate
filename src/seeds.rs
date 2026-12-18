@@ -20,11 +20,18 @@ pub fn load(path: &Path) -> Result<Vec<PublicKey>> {
 }
 
 fn parse(text: &str) -> Result<Vec<PublicKey>> {
+    entries(text).map(key).collect()
+}
+
+/// The lines of a file of keys, without the blank ones and what follows a `#`.
+pub fn entries(text: &str) -> impl Iterator<Item = &str> {
     text.lines()
         .map(|line| line.split('#').next().unwrap_or_default().trim())
-        .filter(|key| !key.is_empty())
-        .map(|key| PublicKey::parse(key).with_context(|| format!("{key} is not a public key")))
-        .collect()
+        .filter(|entry| !entry.is_empty())
+}
+
+pub fn key(text: &str) -> Result<PublicKey> {
+    PublicKey::parse(text).with_context(|| format!("{text} is not a public key"))
 }
 
 #[cfg(test)]

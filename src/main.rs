@@ -1,4 +1,5 @@
 mod authors;
+mod exclusions;
 mod files;
 mod index;
 mod list;
@@ -18,6 +19,8 @@ use clap::{Parser, Subcommand};
 use nostr_lmdb::NostrLmdb;
 use nostr_sdk::prelude::RelayUrl;
 
+use crate::exclusions::Exclusions;
+use crate::index::Rules;
 use crate::list::List;
 
 const DEFAULT_RELAYS: [&str; 2] = ["wss://relay.primal.net", "wss://relay.ditto.pub"];
@@ -32,6 +35,11 @@ struct Cli {
     /// Keys the network starts from, one npub per line
     #[arg(long, global = true, default_value = "seeds.txt")]
     seeds: PathBuf,
+
+    /// Keys taken out by hand, one per line, or with `engagement` after the key to only
+    /// stop its engagement from counting
+    #[arg(long, global = true, default_value = "exclusions.txt")]
+    exclusions: PathBuf,
 
     #[command(subcommand)]
     command: Command,
@@ -77,8 +85,9 @@ enum Command {
         #[arg(long, value_enum, default_value_t = List::Articles)]
         list: List,
 
-        /// Distinct keys of the network that must count, from outside the author's own group
-        #[arg(long, default_value_t = 1)]
+        /// Keys of the network that must count, from outside the author's own group and
+        /// reached from the seeds by chains of engagement that share no key
+        #[arg(long, default_value_t = 2)]
         min_engagers: usize,
 
         /// Print the list as JSON, with the ids of the events that prove each membership
@@ -91,8 +100,9 @@ enum Command {
         #[arg(long, value_enum, default_value_t = List::Articles)]
         list: List,
 
-        /// Distinct keys of the network that must count, from outside the author's own group
-        #[arg(long, default_value_t = 1)]
+        /// Keys of the network that must count, from outside the author's own group and
+        /// reached from the seeds by chains of engagement that share no key
+        #[arg(long, default_value_t = 2)]
         min_engagers: usize,
 
         /// Only show this many authors
@@ -105,8 +115,9 @@ enum Command {
         #[arg(long, default_value = "site/data")]
         out: PathBuf,
 
-        /// Distinct keys of the network that must count, from outside the author's own group
-        #[arg(long, default_value_t = 1)]
+        /// Keys of the network that must count, from outside the author's own group and
+        /// reached from the seeds by chains of engagement that share no key
+        #[arg(long, default_value_t = 2)]
         min_engagers: usize,
     },
 }
@@ -116,6 +127,13 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     std::fs::create_dir_all(&cli.db)?;
     let db = NostrLmdb::open(&cli.db).await?;
+    let rules = |min_engagers| {
+        anyhow::Ok(Rules {
+            seeds: seeds::load(&cli.seeds)?,
+            exclusions: Exclusions::load(&cli.exclusions)?,
+            min_engagers,
+        })
+    };
 
     match cli.command {
         Command::Sync {
@@ -144,14 +162,12 @@ async fn main() -> Result<()> {
             list,
             min_engagers,
             limit,
-        } => review::run(&db, list, &seeds::load(&cli.seeds)?, min_engagers, limit).await,
+        } => review::run(&db, list, &rules(min_engagers)?, limit).await,
         Command::Authors {
             list,
             min_engagers,
             json,
-        } => authors::run(&db, list, &seeds::load(&cli.seeds)?, min_engagers, json).await,
-        Command::Site { out, min_engagers } => {
-            site::run(&db, &seeds::load(&cli.seeds)?, min_engagers, &out).await
-        }
+        } => authors::run(&db, list, &rules(min_engagers)?, json).await,
+        Command::Site { out, min_engagers } => site::run(&db, &rules(min_engagers)?, &out).await,
     }
 }
