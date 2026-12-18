@@ -6,6 +6,7 @@ use nostr_lmdb::NostrLmdb;
 use nostr_sdk::prelude::*;
 use serde::Serialize;
 
+use crate::files;
 use crate::index::{ACTIONS, Author, Index};
 use crate::list::List;
 use crate::review::excerpt;
@@ -106,7 +107,7 @@ pub async fn run(db: &NostrLmdb, min_engagers: usize, out: &Path) -> Result<()> 
         };
 
         let path = out.join(format!("{}.json", list.plural()));
-        std::fs::write(&path, serde_json::to_vec(&data)?)?;
+        files::replace(&path, &serde_json::to_vec(&data)?)?;
         eprintln!(
             "{}: {} {}",
             path.display(),

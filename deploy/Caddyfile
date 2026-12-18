@@ -1,0 +1,5 @@
+agate.example.com {
+	root * /var/lib/agate/site
+	encode
+	file_server
+}

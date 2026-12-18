@@ -1,15 +1,18 @@
 mod authors;
+mod files;
 mod index;
 mod list;
 mod network;
 mod outbox;
 mod review;
 mod site;
+mod store;
 mod sync;
 
 use std::path::PathBuf;
+use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use clap::{Parser, Subcommand};
 use nostr_lmdb::NostrLmdb;
 use nostr_sdk::prelude::RelayUrl;
@@ -45,13 +48,27 @@ enum Command {
         #[arg(long)]
         no_outbox: bool,
 
-        /// Only go back this many days
+        /// Only go back this many days for what is met for the first time
         #[arg(long)]
         days: Option<u64>,
+
+        /// Ask for everything again, not only for what came since the last sync
+        #[arg(long)]
+        full: bool,
+
+        /// Give up after this many minutes
+        #[arg(long)]
+        timeout: Option<u64>,
 
         /// Skip the download of works and engagement, only refresh the profiles the review shows
         #[arg(long)]
         profiles_only: bool,
+    },
+    /// Delete the works and the engagement older than a number of days
+    Prune {
+        /// How many days to keep
+        #[arg(long)]
+        days: u64,
     },
     /// Build a list from the local store
     Authors {
@@ -104,8 +121,24 @@ async fn main() -> Result<()> {
             relays,
             no_outbox,
             days,
+            full,
+            timeout,
             profiles_only,
-        } => sync::run(&db, &relays, !no_outbox, days, profiles_only).await,
+        } => {
+            let _lock = files::lock(&cli.db.join("sync.lock"))?;
+            let state = cli.db.join("sync.json");
+            let sync = sync::run(&db, &state, &relays, !no_outbox, days, full, profiles_only);
+            match timeout {
+                Some(minutes) => tokio::time::timeout(Duration::from_secs(minutes * 60), sync)
+                    .await
+                    .map_err(|_| anyhow!("the sync did not finish in {minutes} minutes"))?,
+                None => sync.await,
+            }
+        }
+        Command::Prune { days } => {
+            let _lock = files::lock(&cli.db.join("sync.lock"))?;
+            sync::prune(&db, &cli.db.join("sync.json"), days).await
+        }
         Command::Review {
             list,
             min_engagers,

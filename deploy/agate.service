@@ -1,0 +1,17 @@
+[Unit]
+Description=Agate: sync the store and rebuild the lists
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=agate
+StateDirectory=agate
+StateDirectoryMode=0755
+WorkingDirectory=/var/lib/agate
+ExecStart=/usr/local/bin/agate sync --timeout 360
+ExecStart=/usr/local/bin/agate site
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes

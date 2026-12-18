@@ -54,6 +54,12 @@ cargo run --release -- authors --list reporters
 
 `sync` first asks a few relays, `--relay` to choose them, for everything of these kinds. It then follows the outbox model (NIP-65): it reads the relay list (`kind:10002`) of every key it knows, asks the write relays of each key for its works and its engagement, and the read relays of each author for what others did with its works. What comes back names new keys and new works, so it goes around a few times. An author who publishes on none of the first relays is found as soon as a known key engaged with its work. The relays shared by the most keys are asked first, and a key is left alone once three of its relays answered. `--no-outbox` keeps to the first relays.
 
+The first `sync` goes back through the whole history, or through the last `--days` days. It writes down what it covered in `sync.json`, next to the store, and the next ones only ask for what came since, with a day of margin: only the keys and the works met for the first time get their history asked for. A relay that failed is asked again from the last sync it answered. `--full` asks for everything again, and so does a `--days` that reaches further back than the last sync.
+
+A relay that refuses a request, goes silent or drops the connection is named in the output, and a `--relay` relay is left alone after three failed requests. `sync` ends with an error when all of them are, when the store cannot take an event, or after `--timeout` minutes. What it stored stays, and the next one starts again from the last sync that finished. Only one `sync` runs on a store at a time.
+
+`prune --days 400` deletes the works and the engagement older than that, which keeps the store from growing forever. The lists then rest on the last 400 days only, as they do after a first `sync --days 400`.
+
 `authors` keeps the authors that at least one key from outside their own group engaged with, and `authors --json` adds the ids of the events that prove each membership. `review` prints the same list as Markdown to read by hand: each author's name and articles, then who engaged and what they wrote, and at the end the authors the group rule leaves out. Both commands take `--list specs` or `--list themes` to build the spec authors or theme creators list instead, by the same rule.
 
 An author's own group is every key that reaches the network only through that author. Agate ties each engager to the authors it engaged with, across all lists, and calls the largest set of keys tied together the network. An engager counts for an author when it still belongs to the network once the author is taken out. So a key that engaged with no one else does not count, and keys that only engage with each other stay out together.
@@ -72,3 +78,27 @@ python3 -m http.server -d site
 ```
 
 Then open http://localhost:8000. To put it online, run `site` and upload the `site` folder to any static host.
+
+## Server
+
+Agate is not a daemon. On a server, a timer runs `sync` then `site` once a day, and a web server serves the `site` folder. `deploy/` holds a systemd service with its timer, and a Caddyfile.
+
+```sh
+cargo build --release
+sudo install target/release/agate /usr/local/bin/
+sudo useradd --system --home-dir /var/lib/agate --shell /usr/sbin/nologin agate
+sudo install -d -o agate -g agate /var/lib/agate
+sudo cp -r site /var/lib/agate/
+sudo chown -R agate: /var/lib/agate/site
+sudo cp deploy/agate.service deploy/agate.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+```
+
+The service gives up on a sync after six hours, and the first sync is the long one: run it by hand, then turn the timer on.
+
+```sh
+sudo -u agate sh -c 'cd /var/lib/agate && agate sync && agate site'
+sudo systemctl enable --now agate.timer
+```
+
+A sync that fails shows in `systemctl status agate` and in `journalctl -u agate`, and the page keeps the lists of the last one that worked. For the web server, put your domain in `deploy/Caddyfile` and give it to Caddy.

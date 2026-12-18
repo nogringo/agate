@@ -6,6 +6,7 @@ use nostr_sdk::prelude::*;
 
 use crate::list::List;
 use crate::network::Network;
+use crate::store::scan;
 
 pub const ACTIONS: [&str; 5] = ["comments", "replies", "reactions", "zaps", "confirmations"];
 pub const ACTORS: [&str; 5] = [
@@ -82,10 +83,7 @@ impl Index {
     /// One index per list, in the order of `List::ALL`. They are built together because
     /// a key's own group shows in its ties across every list.
     pub async fn all(db: &NostrLmdb) -> Result<Vec<Self>> {
-        let mut indexes = Vec::new();
-        for list in List::ALL {
-            indexes.push(Self::load(db, list).await?);
-        }
+        let mut indexes = Self::load(db).await?;
 
         // A report costs nothing and anyone can repeat it, so reports tie no one into the
         // network: the key that confirms one has to be part of it already.
@@ -114,23 +112,62 @@ impl Index {
             .expect("every list has an index"))
     }
 
-    /// Every other key's engagement, before any of it is set aside.
-    async fn load(db: &NostrLmdb, list: List) -> Result<Self> {
-        let mut index = Self {
-            list,
-            ids: HashMap::new(),
-            authors: BTreeMap::new(),
-            events: [0; ACTIONS.len()],
-        };
-        if list == List::Reporters {
-            index.load_reports(db).await?;
-            return Ok(index);
+    /// Every other key's engagement, before any of it is set aside. Each kind of event is
+    /// read once for all the lists, and only what the lists show is kept.
+    async fn load(db: &NostrLmdb) -> Result<Vec<Self>> {
+        let mut indexes = Vec::new();
+        for list in List::ALL {
+            let mut index = Self {
+                list,
+                ids: HashMap::new(),
+                authors: BTreeMap::new(),
+                events: [0; ACTIONS.len()],
+            };
+            if list == List::Reporters {
+                index.load_reports(db).await?;
+            } else {
+                index.load_works(db).await?;
+            }
+            indexes.push(index);
         }
-        let kind = list.kind();
 
-        for work in db.query(Filter::new().kind(kind)).await? {
+        let engagement = [
+            (COMMENT, Kind::Comment, ROOT),
+            (REPLY, Kind::TextNote, DIRECT),
+            (REACTION, Kind::Reaction, DIRECT),
+            (ZAP, Kind::ZapReceipt, DIRECT),
+        ];
+        for (action, kind, tags) in engagement {
+            let credit = |event: Event| {
+                let request = (action == ZAP).then(|| zap_request(&event)).flatten();
+                let signed = match action {
+                    ZAP => request.as_ref(),
+                    // NIP-25: "-" is a downvote, which does not vouch for the author.
+                    REACTION if event.content == "-" => None,
+                    _ => Some(&event),
+                };
+                let earned = indexes
+                    .iter_mut()
+                    .filter(|index| index.list != List::Reporters);
+                for index in earned {
+                    if !index.targets(&event, tags).is_empty() {
+                        index.events[action] += 1;
+                    }
+                    if let Some(signed) = signed {
+                        index.record(action, signed, tags, event.id);
+                    }
+                }
+            };
+            scan(db, Filter::new().kind(kind), credit).await?;
+        }
+        Ok(indexes)
+    }
+
+    async fn load_works(&mut self, db: &NostrLmdb) -> Result<()> {
+        let kind = self.list.kind();
+        let keep = |work: Event| {
             let Some(identifier) = work.tags.identifier() else {
-                continue;
+                return;
             };
             let title = work
                 .tags
@@ -139,8 +176,8 @@ impl Index {
                 .and_then(|tag| tag.content())
                 .map(str::to_owned);
             let coordinate = Coordinate::new(kind, work.pubkey).identifier(identifier);
-            index.ids.insert(work.id, coordinate.clone());
-            index.authors.entry(work.pubkey).or_default().works.insert(
+            self.ids.insert(work.id, coordinate.clone());
+            self.authors.entry(work.pubkey).or_default().works.insert(
                 coordinate,
                 Work {
                     id: work.id,
@@ -148,52 +185,15 @@ impl Index {
                     created_at: work.created_at,
                 },
             );
-        }
-
-        let comments = db.query(Filter::new().kind(Kind::Comment)).await?;
-        let replies = db.query(Filter::new().kind(Kind::TextNote)).await?;
-        let reactions = db.query(Filter::new().kind(Kind::Reaction)).await?;
-        let zaps = db.query(Filter::new().kind(Kind::ZapReceipt)).await?;
-        let pointing = [
-            (&comments, ROOT),
-            (&replies, DIRECT),
-            (&reactions, DIRECT),
-            (&zaps, DIRECT),
-        ]
-        .map(|(events, tags)| {
-            events
-                .iter()
-                .filter(|event| !index.targets(event, tags).is_empty())
-                .count()
-        });
-        index.events[..pointing.len()].copy_from_slice(&pointing);
-
-        for comment in &comments {
-            index.record(COMMENT, comment, ROOT, comment.id);
-        }
-        for reply in &replies {
-            index.record(REPLY, reply, DIRECT, reply.id);
-        }
-        for reaction in &reactions {
-            // NIP-25: "-" is a downvote, which does not vouch for the author.
-            if reaction.content != "-" {
-                index.record(REACTION, reaction, DIRECT, reaction.id);
-            }
-        }
-        for receipt in &zaps {
-            if let Some(request) = zap_request(receipt) {
-                index.record(ZAP, &request, DIRECT, receipt.id);
-            }
-        }
-
-        Ok(index)
+        };
+        scan(db, Filter::new().kind(kind), keep).await
     }
 
     /// NIP-56. A reporter's works are its reports, one per key it reported, and the
     /// engagement with a report is every other key's report on that same key.
     async fn load_reports(&mut self, db: &NostrLmdb) -> Result<()> {
         let mut reported: BTreeMap<PublicKey, BTreeMap<PublicKey, Event>> = BTreeMap::new();
-        for report in db.query(Filter::new().kind(Kind::Reporting)).await? {
+        let keep_first = |report: Event| {
             for tag in report.tags.iter().filter(|tag| tag.kind() == "p") {
                 let Some(key) = tag.content().and_then(|key| PublicKey::from_hex(key).ok()) else {
                     continue;
@@ -210,7 +210,8 @@ impl Index {
                     })
                     .or_insert_with(|| report.clone());
             }
-        }
+        };
+        scan(db, Filter::new().kind(Kind::Reporting), keep_first).await?;
 
         for (key, reports) in &reported {
             let npub = key.to_bech32()?;
@@ -382,12 +383,14 @@ mod tests {
             db.save_event(event).await?;
         }
 
-        let themes = Index::load(&db, List::Themes).await?;
+        let lists = Index::load(&db).await?;
+        let of = |list| lists.iter().find(|index| index.list == list).unwrap();
+        let themes = of(List::Themes);
         let members = themes.members(1);
         assert_eq!(members.len(), 1);
         assert_eq!(members[0].1.engagers(), BTreeSet::from([fan.public_key()]));
         assert_eq!(themes.events[REACTION], 2);
-        assert!(Index::load(&db, List::Specs).await?.authors.is_empty());
+        assert!(of(List::Specs).authors.is_empty());
 
         drop(db);
         std::fs::remove_dir_all(path)?;

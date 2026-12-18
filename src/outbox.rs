@@ -5,6 +5,8 @@ use anyhow::Result;
 use nostr_lmdb::NostrLmdb;
 use nostr_sdk::prelude::*;
 
+use crate::store::scan;
+
 /// How many of a key's relays have to answer before the others are left alone.
 const RELAYS_PER_KEY: usize = 3;
 /// NIP-65 asks for 2 to 4 relays per marker: what follows in a longer list is not read.
@@ -20,9 +22,8 @@ pub struct RelayLists {
 impl RelayLists {
     pub async fn load(db: &NostrLmdb) -> Result<Self> {
         let mut lists = Self::default();
-        for list in db.query(Filter::new().kind(Kind::RelayList)).await? {
-            lists.add(&list);
-        }
+        let relay_lists = Filter::new().kind(Kind::RelayList);
+        scan(db, relay_lists, |list| lists.add(&list)).await?;
         Ok(lists)
     }
 
@@ -92,6 +93,11 @@ impl Plan {
         for key in keys {
             *self.answered.entry(*key).or_default() += 1;
         }
+    }
+
+    /// Whether one relay of the key at least answered about it.
+    pub fn reached(&self, key: &PublicKey) -> bool {
+        self.answered.contains_key(key)
     }
 }
 
@@ -180,5 +186,6 @@ mod tests {
         assert_eq!(plan.pending(&[ann, bob]), [bob]);
         plan.answered(&[bob]);
         assert!(plan.pending(&[ann, bob]).is_empty());
+        assert!(plan.reached(&ann) && plan.reached(&bob) && !plan.reached(&carl));
     }
 }
