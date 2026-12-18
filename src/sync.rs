@@ -20,7 +20,7 @@ fn engagement_filters() -> Vec<(&'static str, Filter)> {
     let kinds = List::ALL.map(List::kind);
     let k = kinds.map(|kind| kind.as_u16().to_string());
     vec![
-        ("articles and specs", Filter::new().kinds(kinds)),
+        ("works", Filter::new().kinds(kinds)),
         (
             "comments",
             Filter::new()

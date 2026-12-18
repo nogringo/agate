@@ -62,10 +62,10 @@ pub async fn run(db: &NostrLmdb, list: List, min_engagers: usize, json: bool) ->
     }
     let [comments, replies, reactions, zaps] = index.events;
     eprintln!(
-        "{} of {} {} authors kept ({} {}, {comments} comments, {replies} replies, {reactions} reactions, {zaps} zap receipts)",
+        "{} of {} {} kept ({} {}, {comments} comments, {replies} replies, {reactions} reactions, {zaps} zap receipts)",
         members.len(),
         index.authors.len(),
-        list.noun(),
+        list.people(),
         index.work_count(),
         list.plural(),
     );

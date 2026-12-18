@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use anyhow::Result;
 use nostr_lmdb::NostrLmdb;
@@ -11,6 +11,10 @@ pub const COMMENT: usize = 0;
 pub const REPLY: usize = 1;
 pub const REACTION: usize = 2;
 pub const ZAP: usize = 3;
+
+/// Tag names that carry a work's address and its event id: NIP-22 roots, then direct references.
+const ROOT: [&str; 2] = ["A", "E"];
+const DIRECT: [&str; 2] = ["a", "e"];
 
 pub struct Work {
     pub id: EventId,
@@ -48,8 +52,10 @@ impl Author {
     }
 }
 
-#[derive(Default)]
 pub struct Index {
+    kind: Kind,
+    /// Only the stored version of each work: a reference to an older version by id is lost.
+    ids: HashMap<EventId, Coordinate>,
     pub authors: BTreeMap<PublicKey, Author>,
     /// Stored events per action that point at this kind of work, whether or not they ended up counting.
     pub events: [usize; ACTIONS.len()],
@@ -57,8 +63,13 @@ pub struct Index {
 
 impl Index {
     pub async fn build(db: &NostrLmdb, list: List) -> Result<Self> {
-        let mut index = Self::default();
         let kind = list.kind();
+        let mut index = Self {
+            kind,
+            ids: HashMap::new(),
+            authors: BTreeMap::new(),
+            events: [0; ACTIONS.len()],
+        };
 
         for work in db.query(Filter::new().kind(kind)).await? {
             let Some(identifier) = work.tags.identifier() else {
@@ -70,8 +81,10 @@ impl Index {
                 .find(|tag| tag.kind() == "title")
                 .and_then(|tag| tag.content())
                 .map(str::to_owned);
+            let coordinate = Coordinate::new(kind, work.pubkey).identifier(identifier);
+            index.ids.insert(work.id, coordinate.clone());
             index.authors.entry(work.pubkey).or_default().works.insert(
-                Coordinate::new(kind, work.pubkey).identifier(identifier),
+                coordinate,
                 Work {
                     id: work.id,
                     title,
@@ -85,33 +98,33 @@ impl Index {
         let reactions = db.query(Filter::new().kind(Kind::Reaction)).await?;
         let zaps = db.query(Filter::new().kind(Kind::ZapReceipt)).await?;
         index.events = [
-            (&comments, "A"),
-            (&replies, "a"),
-            (&reactions, "a"),
-            (&zaps, "a"),
+            (&comments, ROOT),
+            (&replies, DIRECT),
+            (&reactions, DIRECT),
+            (&zaps, DIRECT),
         ]
-        .map(|(events, tag_name)| {
+        .map(|(events, tags)| {
             events
                 .iter()
-                .filter(|event| targets(event, tag_name).any(|target| target.kind == kind))
+                .filter(|event| !index.targets(event, tags).is_empty())
                 .count()
         });
 
         for comment in &comments {
-            index.record(COMMENT, comment, "A", comment.id);
+            index.record(COMMENT, comment, ROOT, comment.id);
         }
         for reply in &replies {
-            index.record(REPLY, reply, "a", reply.id);
+            index.record(REPLY, reply, DIRECT, reply.id);
         }
         for reaction in &reactions {
             // NIP-25: "-" is a downvote, which does not vouch for the author.
             if reaction.content != "-" {
-                index.record(REACTION, reaction, "a", reaction.id);
+                index.record(REACTION, reaction, DIRECT, reaction.id);
             }
         }
         for receipt in &zaps {
             if let Some(request) = zap_request(receipt) {
-                index.record(ZAP, &request, "a", receipt.id);
+                index.record(ZAP, &request, DIRECT, receipt.id);
             }
         }
 
@@ -134,11 +147,12 @@ impl Index {
     }
 
     /// Credits the signer of `signed` for every known work by someone else it points at.
-    fn record(&mut self, action: usize, signed: &Event, tag_name: &str, proof: EventId) {
-        let targets: HashSet<Coordinate> = targets(signed, tag_name)
-            .filter(|target| target.public_key != signed.pubkey)
-            .collect();
+    fn record(&mut self, action: usize, signed: &Event, tags: [&str; 2], proof: EventId) {
+        let targets = self.targets(signed, tags);
         for work in targets {
+            if work.public_key == signed.pubkey {
+                continue;
+            }
             let Some(author) = self.authors.get_mut(&work.public_key) else {
                 continue;
             };
@@ -154,14 +168,25 @@ impl Index {
             }
         }
     }
-}
 
-fn targets<'a>(event: &'a Event, tag_name: &'a str) -> impl Iterator<Item = Coordinate> + 'a {
-    event
-        .tags
-        .iter()
-        .filter(move |tag| tag.kind() == tag_name)
-        .filter_map(|tag| Coordinate::from_kpi_format(tag.content()?).ok())
+    /// The works of this list's kind that `event` points at, by address or by event id.
+    fn targets(&self, event: &Event, [address, id]: [&str; 2]) -> HashSet<Coordinate> {
+        event
+            .tags
+            .iter()
+            .filter_map(|tag| {
+                let content = tag.content()?;
+                if tag.kind() == address {
+                    Coordinate::from_kpi_format(content).ok()
+                } else if tag.kind() == id {
+                    self.ids.get(&EventId::from_hex(content).ok()?).cloned()
+                } else {
+                    None
+                }
+            })
+            .filter(|target| target.kind == self.kind)
+            .collect()
+    }
 }
 
 /// The zap request inside a receipt: the only part of a zap its sender signs.
@@ -172,4 +197,41 @@ fn zap_request(receipt: &Event) -> Option<Event> {
         .find(|tag| tag.kind() == "description")?;
     let request = Event::from_json(description.content()?).ok()?;
     (request.kind == Kind::ZapRequest && request.verify().is_ok()).then_some(request)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn credits_a_reaction_that_names_the_work_by_event_id_only() -> Result<()> {
+        let path =
+            std::env::temp_dir().join(format!("agate-test-{}", Keys::generate().public_key()));
+        let db = NostrLmdb::open(&path).await?;
+        let (creator, fan) = (Keys::generate(), Keys::generate());
+
+        let theme = EventBuilder::new(List::Themes.kind(), "")
+            .tag(Tag::identifier("dusk"))
+            .finalize(&creator)?;
+        let by_fan = EventBuilder::new(Kind::Reaction, "+")
+            .tag(Tag::event(theme.id))
+            .finalize(&fan)?;
+        let by_creator = EventBuilder::new(Kind::Reaction, "+")
+            .tag(Tag::event(theme.id))
+            .finalize(&creator)?;
+        for event in [&theme, &by_fan, &by_creator] {
+            db.save_event(event).await?;
+        }
+
+        let themes = Index::build(&db, List::Themes).await?;
+        let members = themes.members(1);
+        assert_eq!(members.len(), 1);
+        assert_eq!(members[0].1.engagers(), BTreeSet::from([fan.public_key()]));
+        assert_eq!(themes.events[REACTION], 2);
+        assert!(Index::build(&db, List::Specs).await?.authors.is_empty());
+
+        drop(db);
+        std::fs::remove_dir_all(path)?;
+        Ok(())
+    }
 }

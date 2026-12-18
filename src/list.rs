@@ -2,7 +2,7 @@ use anyhow::Result;
 use clap::ValueEnum;
 use nostr_sdk::prelude::*;
 
-const ARTICLE_VIEWER: &str = "https://njump.me";
+const VIEWER: &str = "https://njump.me";
 const SPEC_VIEWER: &str = "https://openspecs.uid.ovh/spec";
 
 /// A list of authors, named after the kind of work that earns a place on it.
@@ -10,22 +10,17 @@ const SPEC_VIEWER: &str = "https://openspecs.uid.ovh/spec";
 pub enum List {
     Articles,
     Specs,
+    Themes,
 }
 
 impl List {
-    pub const ALL: [List; 2] = [List::Articles, List::Specs];
+    pub const ALL: [List; 3] = [List::Articles, List::Specs, List::Themes];
 
     pub fn kind(self) -> Kind {
         match self {
             List::Articles => Kind::LongFormTextNote,
             List::Specs => Kind::from_u16(30817),
-        }
-    }
-
-    pub fn noun(self) -> &'static str {
-        match self {
-            List::Articles => "article",
-            List::Specs => "spec",
+            List::Themes => Kind::from_u16(36767),
         }
     }
 
@@ -33,6 +28,15 @@ impl List {
         match self {
             List::Articles => "articles",
             List::Specs => "specs",
+            List::Themes => "themes",
+        }
+    }
+
+    pub fn people(self) -> &'static str {
+        match self {
+            List::Articles => "article authors",
+            List::Specs => "spec authors",
+            List::Themes => "theme creators",
         }
     }
 
@@ -44,6 +48,6 @@ impl List {
             return Ok(format!("{SPEC_VIEWER}/{npub}/{}", work.identifier));
         }
         let naddr = Nip19Coordinate::new(work.clone(), []).to_bech32()?;
-        Ok(format!("{ARTICLE_VIEWER}/{naddr}"))
+        Ok(format!("{VIEWER}/{naddr}"))
     }
 }

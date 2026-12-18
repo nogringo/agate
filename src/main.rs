@@ -31,7 +31,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Download articles, specs and the engagement around them
+    /// Download articles, specs, themes and the engagement around them
     Sync {
         /// Relay to read from (repeatable)
         #[arg(long = "relay", default_values = DEFAULT_RELAYS)]
@@ -41,7 +41,7 @@ enum Command {
         #[arg(long)]
         days: Option<u64>,
 
-        /// Skip articles, specs and engagement, only refresh the profiles the review shows
+        /// Skip the download of works and engagement, only refresh the profiles the review shows
         #[arg(long)]
         profiles_only: bool,
     },

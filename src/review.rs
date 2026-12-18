@@ -18,7 +18,7 @@ pub async fn run(
     limit: Option<usize>,
 ) -> Result<()> {
     let index = Index::build(db, list).await?;
-    let (noun, plural) = (list.noun(), list.plural());
+    let (title, plural) = (list.people(), list.plural());
     let mut members = index.members(min_engagers);
     let kept = members.len();
     members.truncate(limit.unwrap_or(usize::MAX));
@@ -29,9 +29,9 @@ pub async fn run(
         .collect();
     let names = Names::load(db, people).await?;
 
-    println!("# {} authors\n", capitalized(noun));
+    println!("# {}\n", capitalized(title));
     println!(
-        "{kept} of {} {noun} authors have at least {min_engagers} other key engaging with their {plural}. Showing {}.",
+        "{kept} of {} {title} have at least {min_engagers} other key engaging with their {plural}. Showing {}.",
         index.authors.len(),
         members.len(),
     );
