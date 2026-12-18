@@ -1,5 +1,6 @@
 mod authors;
 mod index;
+mod list;
 mod review;
 mod sync;
 
@@ -8,6 +9,8 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use nostr_lmdb::NostrLmdb;
+
+use crate::list::List;
 
 const DEFAULT_RELAYS: [&str; 3] = [
     "wss://relay.primal.net",
@@ -28,7 +31,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Download articles and the engagement around them
+    /// Download articles, specs and the engagement around them
     Sync {
         /// Relay to read from (repeatable)
         #[arg(long = "relay", default_values = DEFAULT_RELAYS)]
@@ -38,13 +41,17 @@ enum Command {
         #[arg(long)]
         days: Option<u64>,
 
-        /// Skip articles and engagement, only refresh the profiles the review shows
+        /// Skip articles, specs and engagement, only refresh the profiles the review shows
         #[arg(long)]
         profiles_only: bool,
     },
-    /// Build the article authors list from the local store
+    /// Build an authors list from the local store
     Authors {
-        /// Distinct other keys that must have engaged with the author's articles
+        /// Which authors list to build
+        #[arg(long, value_enum, default_value_t = List::Articles)]
+        list: List,
+
+        /// Distinct other keys that must have engaged with the author's work
         #[arg(long, default_value_t = 1)]
         min_engagers: usize,
 
@@ -52,9 +59,13 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Print the list as Markdown, with names, articles and who engaged, to read by hand
+    /// Print a list as Markdown, with names, works and who engaged, to read by hand
     Review {
-        /// Distinct other keys that must have engaged with the author's articles
+        /// Which authors list to print
+        #[arg(long, value_enum, default_value_t = List::Articles)]
+        list: List,
+
+        /// Distinct other keys that must have engaged with the author's work
         #[arg(long, default_value_t = 1)]
         min_engagers: usize,
 
@@ -77,9 +88,14 @@ async fn main() -> Result<()> {
             profiles_only,
         } => sync::run(&db, &relays, days, profiles_only).await,
         Command::Review {
+            list,
             min_engagers,
             limit,
-        } => review::run(&db, min_engagers, limit).await,
-        Command::Authors { min_engagers, json } => authors::run(&db, min_engagers, json).await,
+        } => review::run(&db, list, min_engagers, limit).await,
+        Command::Authors {
+            list,
+            min_engagers,
+            json,
+        } => authors::run(&db, list, min_engagers, json).await,
     }
 }

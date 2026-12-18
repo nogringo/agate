@@ -2,7 +2,7 @@
 
 Agate produces lists of Nostr public keys you can trust. A relay, a push server, a Blossom server or a client downloads a list and decides on its own whether to let an event, a blob or a notification through.
 
-Agate is at an early stage: only a first draft of the article authors list exists.
+Agate is at an early stage: only first drafts of the article authors list and the spec authors list exist.
 
 ## Why
 
@@ -38,14 +38,16 @@ Agate does not replace a follow-based web of trust: keep yours for the home feed
 
 The first step is the article authors list: build it, read it by hand, and measure how many legitimate comments a web of trust hides compared with Agate.
 
-A first draft of that list can be built today:
+A first draft of that list can be built today, and one of the spec authors list with `--list specs`:
 
 ```sh
 cargo run --release -- sync --days 30
 cargo run --release -- authors
 cargo run --release -- review > review.md
+cargo run --release -- authors --list specs
+cargo run --release -- review --list specs > specs.md
 ```
 
-`sync` downloads articles (`kind:30023`) and what others did with them into a local store: NIP-22 comments, `kind:1` notes that reference them, reactions and zap receipts. A zap counts for the key that signed the zap request inside the receipt. `authors` keeps the authors that at least one other key engaged with, and `authors --json` adds the ids of the events that prove each membership. `review` prints the same list as Markdown to read by hand: each author's name and articles, then who engaged and what they wrote.
+`sync` downloads articles (`kind:30023`), specs (`kind:30817`) and what others did with them into a local store: NIP-22 comments, `kind:1` notes that reference them, reactions and zap receipts. A zap counts for the key that signed the zap request inside the receipt. `authors` keeps the authors that at least one other key engaged with, and `authors --json` adds the ids of the events that prove each membership. `review` prints the same list as Markdown to read by hand: each author's name and articles, then who engaged and what they wrote. Both commands take `--list specs` to build the spec authors list instead, by the same rule.
 
 Not done yet: reports, the halo, and the rule that engagement must come from outside the author's own group. For now any other key counts.

@@ -8,6 +8,7 @@ use nostr_lmdb::NostrLmdb;
 use nostr_sdk::prelude::*;
 
 use crate::index::Index;
+use crate::list::List;
 
 const PAGE_SIZE: usize = 500;
 const PAGE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -16,20 +17,21 @@ const AUTHORS_PER_REQUEST: usize = 200;
 const REQUESTS_PER_RELAY: usize = 8;
 
 fn engagement_filters() -> Vec<(&'static str, Filter)> {
-    let article_kind = Kind::LongFormTextNote.as_u16().to_string();
+    let kinds = List::ALL.map(List::kind);
+    let k = kinds.map(|kind| kind.as_u16().to_string());
     vec![
-        ("articles", Filter::new().kind(Kind::LongFormTextNote)),
+        ("articles and specs", Filter::new().kinds(kinds)),
         (
             "comments",
             Filter::new()
                 .kind(Kind::Comment)
-                .custom_tag(SingleLetterTag::UPPERCASE_K, article_kind.clone()),
+                .custom_tags(SingleLetterTag::UPPERCASE_K, k.clone()),
         ),
         (
             "reactions",
             Filter::new()
                 .kind(Kind::Reaction)
-                .custom_tag(SingleLetterTag::LOWERCASE_K, article_kind),
+                .custom_tags(SingleLetterTag::LOWERCASE_K, k),
         ),
     ]
 }
@@ -67,14 +69,14 @@ pub async fn run(
         }
         join_all(tasks).await;
 
-        // Zap receipts and kind:1 replies carry no `k` tag, so they are asked for by article.
-        let index = Index::build(db).await?;
-        let articles: Vec<&Coordinate> = index
-            .authors
-            .values()
-            .flat_map(|author| author.articles.keys())
+        // Zap receipts and kind:1 replies carry no `k` tag, so they are asked for by work.
+        let indexes = indexes(db).await?;
+        let works: Vec<&Coordinate> = indexes
+            .iter()
+            .flat_map(|index| index.authors.values())
+            .flat_map(|author| author.works.keys())
             .collect();
-        let filters = articles
+        let filters = works
             .chunks(COORDINATES_PER_REQUEST)
             .map(|batch| {
                 bounded(
@@ -87,10 +89,10 @@ pub async fn run(
         download_all(client, db, relays, "replies and zaps", filters).await;
     }
 
-    let index = Index::build(db).await?;
-    let people: Vec<PublicKey> = index
-        .members(1)
-        .into_iter()
+    let indexes = indexes(db).await?;
+    let people: Vec<PublicKey> = indexes
+        .iter()
+        .flat_map(|index| index.members(1))
         .flat_map(|(pubkey, author)| author.engagers().into_iter().chain([*pubkey]))
         .collect::<BTreeSet<_>>()
         .into_iter()
@@ -107,6 +109,14 @@ pub async fn run(
 
     client.shutdown().await;
     Ok(())
+}
+
+async fn indexes(db: &NostrLmdb) -> Result<Vec<Index>> {
+    let mut indexes = Vec::new();
+    for list in List::ALL {
+        indexes.push(Index::build(db, list).await?);
+    }
+    Ok(indexes)
 }
 
 /// Runs every filter against every relay, a few requests at a time per relay.

@@ -6,18 +6,20 @@ use nostr_sdk::prelude::*;
 use serde::Serialize;
 
 use crate::index::{ACTIONS, Index};
+use crate::list::List;
 
 #[derive(Serialize)]
 struct Member {
     npub: String,
     pubkey: PublicKey,
     engagers: usize,
-    articles: Vec<EventId>,
+    #[serde(flatten)]
+    works: BTreeMap<&'static str, Vec<EventId>>,
     proofs: BTreeMap<&'static str, Vec<EventId>>,
 }
 
-pub async fn run(db: &NostrLmdb, min_engagers: usize, json: bool) -> Result<()> {
-    let index = Index::build(db).await?;
+pub async fn run(db: &NostrLmdb, list: List, min_engagers: usize, json: bool) -> Result<()> {
+    let index = Index::build(db, list).await?;
     let members = index.members(min_engagers);
 
     if json {
@@ -28,7 +30,10 @@ pub async fn run(db: &NostrLmdb, min_engagers: usize, json: bool) -> Result<()> 
                     npub: pubkey.to_bech32()?,
                     pubkey: *pubkey,
                     engagers: author.engagers().len(),
-                    articles: author.articles.values().map(|article| article.id).collect(),
+                    works: BTreeMap::from([(
+                        list.plural(),
+                        author.works.values().map(|work| work.id).collect(),
+                    )]),
                     proofs: ACTIONS
                         .iter()
                         .enumerate()
@@ -41,23 +46,28 @@ pub async fn run(db: &NostrLmdb, min_engagers: usize, json: bool) -> Result<()> 
         return Ok(());
     }
 
-    println!("npub\tarticles\tengagers\tcommenters\trepliers\treactors\tzappers");
+    println!(
+        "npub\t{}\tengagers\tcommenters\trepliers\treactors\tzappers",
+        list.plural()
+    );
     for (pubkey, author) in &members {
         let [commenters, repliers, reactors, zappers] =
             std::array::from_fn(|action| author.engagers_by(action).len());
         println!(
             "{}\t{}\t{}\t{commenters}\t{repliers}\t{reactors}\t{zappers}",
             pubkey.to_bech32()?,
-            author.articles.len(),
+            author.works.len(),
             author.engagers().len(),
         );
     }
     let [comments, replies, reactions, zaps] = index.events;
     eprintln!(
-        "{} of {} article authors kept ({} articles, {comments} comments, {replies} replies, {reactions} reactions, {zaps} zap receipts)",
+        "{} of {} {} authors kept ({} {}, {comments} comments, {replies} replies, {reactions} reactions, {zaps} zap receipts)",
         members.len(),
         index.authors.len(),
-        index.article_count(),
+        list.noun(),
+        index.work_count(),
+        list.plural(),
     );
     Ok(())
 }

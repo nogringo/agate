@@ -4,13 +4,15 @@ use anyhow::Result;
 use nostr_lmdb::NostrLmdb;
 use nostr_sdk::prelude::*;
 
+use crate::list::List;
+
 pub const ACTIONS: [&str; 4] = ["comments", "replies", "reactions", "zaps"];
 pub const COMMENT: usize = 0;
 pub const REPLY: usize = 1;
 pub const REACTION: usize = 2;
 pub const ZAP: usize = 3;
 
-pub struct Article {
+pub struct Work {
     pub id: EventId,
     pub title: Option<String>,
     pub created_at: Timestamp,
@@ -19,7 +21,7 @@ pub struct Article {
 pub struct Engagement {
     pub action: usize,
     pub engager: PublicKey,
-    pub article: Coordinate,
+    pub work: Coordinate,
     /// The event a relay serves as evidence. For a zap it is the receipt.
     pub proof: EventId,
     pub text: String,
@@ -28,7 +30,7 @@ pub struct Engagement {
 
 #[derive(Default)]
 pub struct Author {
-    pub articles: BTreeMap<Coordinate, Article>,
+    pub works: BTreeMap<Coordinate, Work>,
     pub engagement: Vec<Engagement>,
 }
 
@@ -49,44 +51,51 @@ impl Author {
 #[derive(Default)]
 pub struct Index {
     pub authors: BTreeMap<PublicKey, Author>,
-    /// Stored events per action, whether or not they ended up counting.
+    /// Stored events per action that point at this kind of work, whether or not they ended up counting.
     pub events: [usize; ACTIONS.len()],
 }
 
 impl Index {
-    pub async fn build(db: &NostrLmdb) -> Result<Self> {
+    pub async fn build(db: &NostrLmdb, list: List) -> Result<Self> {
         let mut index = Self::default();
+        let kind = list.kind();
 
-        for article in db.query(Filter::new().kind(Kind::LongFormTextNote)).await? {
-            let Some(identifier) = article.tags.identifier() else {
+        for work in db.query(Filter::new().kind(kind)).await? {
+            let Some(identifier) = work.tags.identifier() else {
                 continue;
             };
-            let title = article
+            let title = work
                 .tags
                 .iter()
                 .find(|tag| tag.kind() == "title")
                 .and_then(|tag| tag.content())
                 .map(str::to_owned);
-            index
-                .authors
-                .entry(article.pubkey)
-                .or_default()
-                .articles
-                .insert(
-                    Coordinate::new(Kind::LongFormTextNote, article.pubkey).identifier(identifier),
-                    Article {
-                        id: article.id,
-                        title,
-                        created_at: article.created_at,
-                    },
-                );
+            index.authors.entry(work.pubkey).or_default().works.insert(
+                Coordinate::new(kind, work.pubkey).identifier(identifier),
+                Work {
+                    id: work.id,
+                    title,
+                    created_at: work.created_at,
+                },
+            );
         }
 
         let comments = db.query(Filter::new().kind(Kind::Comment)).await?;
         let replies = db.query(Filter::new().kind(Kind::TextNote)).await?;
         let reactions = db.query(Filter::new().kind(Kind::Reaction)).await?;
         let zaps = db.query(Filter::new().kind(Kind::ZapReceipt)).await?;
-        index.events = [comments.len(), replies.len(), reactions.len(), zaps.len()];
+        index.events = [
+            (&comments, "A"),
+            (&replies, "a"),
+            (&reactions, "a"),
+            (&zaps, "a"),
+        ]
+        .map(|(events, tag_name)| {
+            events
+                .iter()
+                .filter(|event| targets(event, tag_name).any(|target| target.kind == kind))
+                .count()
+        });
 
         for comment in &comments {
             index.record(COMMENT, comment, "A", comment.id);
@@ -109,11 +118,8 @@ impl Index {
         Ok(index)
     }
 
-    pub fn article_count(&self) -> usize {
-        self.authors
-            .values()
-            .map(|author| author.articles.len())
-            .sum()
+    pub fn work_count(&self) -> usize {
+        self.authors.values().map(|author| author.works.len()).sum()
     }
 
     /// Authors that at least `min_engagers` other keys engaged with, most engaged first.
@@ -127,24 +133,20 @@ impl Index {
         members
     }
 
-    /// Credits the signer of `signed` for every known article by someone else it points at.
+    /// Credits the signer of `signed` for every known work by someone else it points at.
     fn record(&mut self, action: usize, signed: &Event, tag_name: &str, proof: EventId) {
-        let targets: HashSet<Coordinate> = signed
-            .tags
-            .iter()
-            .filter(|tag| tag.kind() == tag_name)
-            .filter_map(|tag| Coordinate::from_kpi_format(tag.content()?).ok())
+        let targets: HashSet<Coordinate> = targets(signed, tag_name)
             .filter(|target| target.public_key != signed.pubkey)
             .collect();
-        for article in targets {
-            let Some(author) = self.authors.get_mut(&article.public_key) else {
+        for work in targets {
+            let Some(author) = self.authors.get_mut(&work.public_key) else {
                 continue;
             };
-            if author.articles.contains_key(&article) {
+            if author.works.contains_key(&work) {
                 author.engagement.push(Engagement {
                     action,
                     engager: signed.pubkey,
-                    article,
+                    work,
                     proof,
                     text: signed.content.clone(),
                     created_at: signed.created_at,
@@ -152,6 +154,14 @@ impl Index {
             }
         }
     }
+}
+
+fn targets<'a>(event: &'a Event, tag_name: &'a str) -> impl Iterator<Item = Coordinate> + 'a {
+    event
+        .tags
+        .iter()
+        .filter(move |tag| tag.kind() == tag_name)
+        .filter_map(|tag| Coordinate::from_kpi_format(tag.content()?).ok())
 }
 
 /// The zap request inside a receipt: the only part of a zap its sender signs.

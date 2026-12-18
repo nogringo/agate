@@ -5,13 +5,20 @@ use nostr_lmdb::NostrLmdb;
 use nostr_sdk::prelude::*;
 
 use crate::index::{Author, COMMENT, Engagement, Index, REACTION, REPLY, ZAP};
+use crate::list::List;
 
 const VIEWER: &str = "https://njump.me";
 const EXCERPT_CHARS: usize = 280;
-const ARTICLES_SHOWN: usize = 10;
+const WORKS_SHOWN: usize = 10;
 
-pub async fn run(db: &NostrLmdb, min_engagers: usize, limit: Option<usize>) -> Result<()> {
-    let index = Index::build(db).await?;
+pub async fn run(
+    db: &NostrLmdb,
+    list: List,
+    min_engagers: usize,
+    limit: Option<usize>,
+) -> Result<()> {
+    let index = Index::build(db, list).await?;
+    let (noun, plural) = (list.noun(), list.plural());
     let mut members = index.members(min_engagers);
     let kept = members.len();
     members.truncate(limit.unwrap_or(usize::MAX));
@@ -22,9 +29,9 @@ pub async fn run(db: &NostrLmdb, min_engagers: usize, limit: Option<usize>) -> R
         .collect();
     let names = Names::load(db, people).await?;
 
-    println!("# Article authors\n");
+    println!("# {} authors\n", capitalized(noun));
     println!(
-        "{kept} of {} article authors have at least {min_engagers} other key engaging with their articles. Showing {}.",
+        "{kept} of {} {noun} authors have at least {min_engagers} other key engaging with their {plural}. Showing {}.",
         index.authors.len(),
         members.len(),
     );
@@ -37,45 +44,41 @@ pub async fn run(db: &NostrLmdb, min_engagers: usize, limit: Option<usize>) -> R
         let [commenters, repliers, reactors, zappers] =
             std::array::from_fn(|action| author.engagers_by(action).len());
         println!(
-            "{} articles. {} engagers: {commenters} commenters, {repliers} repliers, {reactors} reactors, {zappers} zappers.",
-            author.articles.len(),
+            "{} {plural}. {} engagers: {commenters} commenters, {repliers} repliers, {reactors} reactors, {zappers} zappers.",
+            author.works.len(),
             author.engagers().len(),
         );
-        articles(author)?;
+        works(author, list)?;
         engagement(author, &names)?;
     }
     Ok(())
 }
 
-fn articles(author: &Author) -> Result<()> {
+fn works(author: &Author, list: List) -> Result<()> {
     let mut engaged: BTreeMap<&Coordinate, usize> = BTreeMap::new();
     for e in &author.engagement {
-        *engaged.entry(&e.article).or_default() += 1;
+        *engaged.entry(&e.work).or_default() += 1;
     }
-    let mut articles: Vec<_> = author.articles.iter().collect();
-    articles.sort_by_key(|(coordinate, article)| {
+    let mut works: Vec<_> = author.works.iter().collect();
+    works.sort_by_key(|(coordinate, work)| {
         std::cmp::Reverse((
             engaged.get(coordinate).copied().unwrap_or(0),
-            article.created_at,
+            work.created_at,
         ))
     });
 
-    println!("\n### Articles\n");
-    for (coordinate, article) in articles.iter().take(ARTICLES_SHOWN) {
-        let title = article
-            .title
-            .as_deref()
-            .map(excerpt)
-            .filter(|t| !t.is_empty());
+    println!("\n### {}\n", capitalized(list.plural()));
+    for (coordinate, work) in works.iter().take(WORKS_SHOWN) {
+        let title = work.title.as_deref().map(excerpt).filter(|t| !t.is_empty());
         println!(
-            "- [{}]({VIEWER}/{}), {} engagements",
+            "- [{}]({}), {} engagements",
             title.unwrap_or_else(|| "(untitled)".to_owned()),
-            Nip19Coordinate::new((*coordinate).clone(), []).to_bech32()?,
+            list.url(coordinate)?,
             engaged.get(coordinate).copied().unwrap_or(0),
         );
     }
-    if articles.len() > ARTICLES_SHOWN {
-        println!("- and {} more", articles.len() - ARTICLES_SHOWN);
+    if works.len() > WORKS_SHOWN {
+        println!("- and {} more", works.len() - WORKS_SHOWN);
     }
     Ok(())
 }
@@ -152,6 +155,14 @@ impl Names {
         };
         Ok(format!("[{name}]({VIEWER}/{npub})"))
     }
+}
+
+fn capitalized(word: &str) -> String {
+    let mut chars = word.chars();
+    chars
+        .next()
+        .map(|first| first.to_uppercase().chain(chars).collect())
+        .unwrap_or_default()
 }
 
 /// One line of text, short enough to scan.
