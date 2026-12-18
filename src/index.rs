@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use anyhow::Result;
@@ -134,16 +135,7 @@ impl Index {
             index.authors.retain(|pubkey, _| !excluded.contains(pubkey));
         }
 
-        // A report costs nothing and anyone can repeat it, so reports bring no one into the
-        // network: the key that confirms one has to be part of it already.
-        let earned = indexes.iter().filter(|index| index.list != List::Reporters);
-        let ties = earned.flat_map(|index| {
-            index
-                .authors
-                .iter()
-                .flat_map(|(pubkey, author)| author.engagement.iter().map(|e| [e.engager, *pubkey]))
-        });
-        let network = Network::new(&rules.seeds, ties, &rules.exclusions);
+        let network = Network::new(&rules.seeds, Self::ties(&indexes), &rules.exclusions);
         for index in &mut indexes {
             for (pubkey, author) in &mut index.authors {
                 let support = network.support(pubkey, &author.engagers(), rules.min_engagers);
@@ -154,6 +146,19 @@ impl Index {
             }
         }
         Ok(indexes)
+    }
+
+    /// Who engaged with whose work, the engager first. A report costs nothing and anyone can
+    /// repeat it, so reports bring no one into the network: the key that confirms one has
+    /// to be part of it already.
+    pub fn ties(indexes: &[Self]) -> impl Iterator<Item = [PublicKey; 2]> {
+        let earned = indexes.iter().filter(|index| index.list != List::Reporters);
+        earned.flat_map(|index| {
+            index
+                .authors
+                .iter()
+                .flat_map(|(pubkey, author)| author.engagement.iter().map(|e| [e.engager, *pubkey]))
+        })
     }
 
     pub async fn build(db: &NostrLmdb, list: List, rules: &Rules) -> Result<Self> {
@@ -186,13 +191,7 @@ impl Index {
 
         for (action, kind, tags) in ENGAGEMENT {
             let credit = |event: Event| {
-                let request = (action == ZAP).then(|| zap_request(&event)).flatten();
-                let signed = match action {
-                    ZAP => request.as_ref(),
-                    // NIP-25: "-" is a downvote, which does not vouch for the author.
-                    REACTION if event.content == "-" => None,
-                    _ => Some(&event),
-                };
+                let signed = signed(action, &event);
                 let open_to_it = indexes
                     .iter_mut()
                     .filter(|index| index.list.actions().contains(&action));
@@ -200,7 +199,7 @@ impl Index {
                     if !index.targets(&event, tags).is_empty() {
                         index.events[action] += 1;
                     }
-                    if let Some(signed) = signed {
+                    if let Some(signed) = &signed {
                         index.record(action, signed, tags, event.id);
                     }
                 }
@@ -393,8 +392,18 @@ fn reason(report: &Event) -> &str {
         .map_or("report", String::as_str)
 }
 
+/// What the key that engaged signed, when the engagement vouches for the work.
+pub fn signed(action: usize, event: &Event) -> Option<Cow<'_, Event>> {
+    match action {
+        ZAP => zap_request(event).map(Cow::Owned),
+        // NIP-25: "-" is a downvote, which does not vouch for the author.
+        REACTION if event.content == "-" => None,
+        _ => Some(Cow::Borrowed(event)),
+    }
+}
+
 /// The zap request inside a receipt: the only part of a zap its sender signs.
-pub fn zap_request(receipt: &Event) -> Option<Event> {
+fn zap_request(receipt: &Event) -> Option<Event> {
     let description = receipt
         .tags
         .iter()

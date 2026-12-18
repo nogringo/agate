@@ -11,11 +11,12 @@ use nostr_lmdb::NostrLmdb;
 use nostr_sdk::prelude::*;
 use serde::{Deserialize, Serialize};
 
+use crate::exclusions::Exclusions;
 use crate::files;
-use crate::index::{ENGAGEMENT, GIT, Index, zap_request};
+use crate::frontier::Frontier;
+use crate::index::{ENGAGEMENT, GIT, Index};
 use crate::list::List;
 use crate::outbox::{Plan, RelayLists};
-use crate::store::scan;
 
 const PAGE_SIZE: usize = 500;
 const PAGE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -26,32 +27,52 @@ const TAG_VALUE_LIMIT: usize = 255;
 const AUTHORS_PER_REQUEST: usize = 200;
 const REQUESTS_PER_RELAY: usize = 8;
 const RELAYS_AT_ONCE: usize = 16;
-/// Each round follows what the one before found: new keys, then the works they point at.
-const OUTBOX_ROUNDS: usize = 4;
+/// Each round goes one step further from the seeds: the authors that the keys of the round
+/// before engaged with. The next sync takes over where this one stopped.
+const ROUNDS: usize = 10;
+/// How many events a key, a work or a reported key brings back per request. Past that the
+/// request goes on without it, so a flood only costs the one that it is about.
+const BUDGET: usize = 2_000;
 /// A relay of the command line that failed this many requests is left alone for the rest of the run.
 const FAILURES_ALLOWED: usize = 3;
 /// An event can reach a relay long after its `created_at`, so what the last sync covered
 /// is asked again from this long before it.
 const MARGIN: Duration = Duration::from_secs(86_400);
 
-fn engagement_filters() -> Vec<(&'static str, Filter)> {
-    let kinds = List::ALL.map(List::kind);
-    let k = kinds.map(|kind| kind.as_u16().to_string());
+/// What the lists read of what each of `keys` did. Each filter has its own budget, so that
+/// the works of a key do not get lost behind its reports or its patches.
+fn done_by(keys: &[PublicKey]) -> Vec<Filter> {
+    let works = List::ALL
+        .into_iter()
+        .filter(|list| *list != List::Reporters);
+    let kinds: Vec<Kind> = works.map(List::kind).collect();
+    let k: Vec<String> = kinds.iter().map(|kind| kind.as_u16().to_string()).collect();
+    let signed = [
+        Filter::new().kinds(kinds),
+        Filter::new().kind(Kind::Reporting),
+        Filter::new().kinds(GIT),
+        Filter::new()
+            .kind(Kind::Comment)
+            .custom_tags(SingleLetterTag::UPPERCASE_K, k.clone()),
+        Filter::new()
+            .kind(Kind::Reaction)
+            .custom_tags(SingleLetterTag::LOWERCASE_K, k),
+    ];
+    let signed = signed.map(|filter| filter.authors(keys.iter().copied()));
+    // A zap receipt is signed by the wallet service. It names the sender in `P`, when it
+    // names it at all.
+    let senders = keys.iter().map(PublicKey::to_hex);
+    let zaps = Filter::new()
+        .kind(Kind::ZapReceipt)
+        .custom_tags(SingleLetterTag::UPPERCASE_P, senders);
+    signed.into_iter().chain([zaps]).collect()
+}
+
+fn relay_lists(keys: &[PublicKey]) -> Vec<Filter> {
     vec![
-        ("works", Filter::new().kinds(kinds)),
-        (
-            "comments",
-            Filter::new()
-                .kind(Kind::Comment)
-                .custom_tags(SingleLetterTag::UPPERCASE_K, k.clone()),
-        ),
-        (
-            "reactions",
-            Filter::new()
-                .kind(Kind::Reaction)
-                .custom_tags(SingleLetterTag::LOWERCASE_K, k),
-        ),
-        ("issues and patches", Filter::new().kinds(GIT)),
+        Filter::new()
+            .kind(Kind::RelayList)
+            .authors(keys.iter().copied()),
     ]
 }
 
@@ -68,24 +89,21 @@ fn batches<'a>(works: impl IntoIterator<Item = &'a Coordinate>) -> Vec<Vec<&'a C
         .collect()
 }
 
-/// Zap receipts and kind:1 replies carry no `k` tag, so they are asked for by work.
-fn untagged(works: &[&Coordinate]) -> Vec<Filter> {
-    let replies_and_zaps = Filter::new().kinds([Kind::TextNote, Kind::ZapReceipt]);
-    vec![replies_and_zaps.coordinates(works.iter().copied())]
+/// What cannot be asked of the key that engaged, and is asked for by work: a zap receipt is
+/// signed by the wallet service, and nothing tells a kind:1 reply or a reaction without a
+/// `k` tag from the rest of what a key wrote.
+fn untagged(works: &[&Coordinate]) -> Filter {
+    let kinds = [Kind::TextNote, Kind::Reaction, Kind::ZapReceipt];
+    Filter::new()
+        .kinds(kinds)
+        .coordinates(works.iter().copied())
 }
 
-/// What the read relays of an author hold about its works. A comment names its root in `A`.
-fn inbox_filters(works: &[&Coordinate]) -> Vec<Filter> {
-    let addresses = works.iter().map(|work| work.to_string());
-    vec![
-        Filter::new()
-            .kinds([Kind::TextNote, Kind::Reaction, Kind::ZapReceipt])
-            .kinds(GIT)
-            .coordinates(works.iter().copied()),
-        Filter::new()
-            .kind(Kind::Comment)
-            .custom_tags(SingleLetterTag::UPPERCASE_A, addresses),
-    ]
+/// Whether the lists can read the event. Most zaps go to notes: such a receipt is not stored.
+fn reads(event: &Event) -> bool {
+    let kinds = List::ALL.map(List::kind);
+    let works = event.tags.coordinates();
+    event.kind != Kind::ZapReceipt || works.into_iter().any(|work| kinds.contains(&work.kind))
 }
 
 /// Whether some relays refuse the filter outright, which says nothing of what they hold.
@@ -101,8 +119,82 @@ fn bounded(filter: Filter, since: Option<Timestamp>) -> Filter {
     }
 }
 
+/// What each key, work or reported key that a request names brought back so far.
+#[derive(Default)]
+struct Spent(HashMap<String, usize>);
+
+impl Spent {
+    /// An event goes on the account of its author when the request names authors, and else
+    /// of every work or key it names among those of the request.
+    fn charge(&mut self, filter: &Filter, event: &Event) {
+        if filter.authors.is_some() {
+            *self.0.entry(event.pubkey.to_hex()).or_default() += 1;
+            return;
+        }
+        let mut named = BTreeSet::new();
+        for tag in event.tags.iter() {
+            let asked = tag.single_letter_tag();
+            let asked = asked.and_then(|name| filter.generic_tags.get(&name));
+            let name = tag
+                .content()
+                .filter(|name| asked.is_some_and(|a| a.contains(*name)));
+            named.extend(name);
+        }
+        for name in named {
+            *self.0.entry(name.to_owned()).or_default() += 1;
+        }
+    }
+
+    /// Takes out of `filter` what went over its budget. False when nothing is left to ask.
+    fn trim(&self, filter: &mut Filter) -> bool {
+        let within = |name: &str| self.0.get(name).is_none_or(|count| *count < BUDGET);
+        if let Some(authors) = &mut filter.authors {
+            authors.retain(|author| within(&author.to_hex()));
+            return !authors.is_empty();
+        }
+        filter.generic_tags.values_mut().all(|values| {
+            values.retain(|value| within(value));
+            !values.is_empty()
+        })
+    }
+}
+
+/// Where the next page of an answer starts.
+#[derive(Default)]
+struct Cursor {
+    until: Option<Timestamp>,
+    largest_page: usize,
+    stepped_over: bool,
+}
+
+impl Cursor {
+    /// Moves past a page of `size` events, `fresh` of them new, the oldest from `oldest`.
+    /// False at the end of the answer.
+    fn advance(&mut self, size: usize, oldest: Option<Timestamp>, fresh: usize) -> bool {
+        let Some(oldest) = oldest else {
+            return false;
+        };
+        self.largest_page = self.largest_page.max(size);
+        // `until` is inclusive, so the page after the last one only repeats its oldest
+        // events. A full page of known events is a second that holds more than a page: the
+        // rest of that second is given up, or it would hide all that is older.
+        let stuck = fresh == 0 && size > 1 && size == self.largest_page;
+        if fresh == 0 && (!stuck || self.stepped_over) {
+            return false;
+        }
+        self.until = Some(if stuck {
+            oldest - Duration::from_secs(1)
+        } else {
+            oldest
+        });
+        self.stepped_over = stuck;
+        true
+    }
+}
+
 /// What the syncs that finished covered, so that the next one only asks for what came since.
 #[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
 struct State {
     /// How far back the last sync went for what it met for the first time. `None` is all of history.
     floor: Option<Timestamp>,
@@ -112,10 +204,14 @@ struct State {
     synced_at: Option<Timestamp>,
     /// Per relay of the command line, when the last sync that it answered in full started.
     relays: BTreeMap<RelayUrl, Timestamp>,
+    /// Keys that the relays of the command line were asked about.
+    explored: BTreeSet<PublicKey>,
     /// Keys that were followed to their own relays.
     followed: BTreeSet<PublicKey>,
     /// Keys whose works were asked about.
     authors: BTreeSet<PublicKey>,
+    /// Reported keys whose other reports were asked for.
+    reported: BTreeSet<PublicKey>,
 }
 
 impl State {
@@ -139,18 +235,26 @@ impl State {
     }
 }
 
-pub async fn run(
-    db: &NostrLmdb,
-    state: &Path,
-    relays: &[RelayUrl],
-    outbox: bool,
-    days: Option<u64>,
-    full: bool,
-    profiles_only: bool,
-) -> Result<()> {
+/// Where a sync starts from, and how far it goes.
+pub struct Scope<'a> {
+    /// The relays of the command line, asked about every key.
+    pub relays: &'a [RelayUrl],
+    pub seeds: &'a [PublicKey],
+    pub exclusions: &'a Exclusions,
+    /// Whether to follow the keys to their own relays (NIP-65).
+    pub outbox: bool,
+    pub days: Option<u64>,
+    pub full: bool,
+    pub profiles_only: bool,
+}
+
+pub async fn run(db: &NostrLmdb, state: &Path, scope: &Scope<'_>) -> Result<()> {
+    let Scope { relays, outbox, .. } = *scope;
     let started = Timestamp::now();
-    let history = days.map(|d| started - Duration::from_secs(d * 86_400));
-    let mut previous = match full {
+    let history = scope
+        .days
+        .map(|d| started - Duration::from_secs(d * 86_400));
+    let mut previous = match scope.full {
         true => State::default(),
         false => State::load(state)?,
     };
@@ -176,67 +280,71 @@ pub async fn run(
         unreachable: RefCell::default(),
     };
 
-    if !profiles_only {
-        let everything = relays.iter().flat_map(|relay| {
-            let since = run.since(relay, run.history, true);
-            engagement_filters()
-                .into_iter()
-                .map(move |(name, filter)| async move {
-                    let (count, complete) =
-                        run.ask(relay, name, bounded(filter, since), true).await?;
-                    if complete {
-                        eprintln!("{relay} {name}: done, {count} events");
-                    }
-                    anyhow::Ok(())
-                })
-        });
-        try_join_all(everything).await?;
-
-        let (mut followed, mut asked) = (BTreeSet::new(), BTreeSet::new());
+    if !scope.profiles_only {
+        let (mut followed, mut asked, mut confirmed) =
+            (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
         let mut reached = previous.followed.clone();
-        for _ in 0..if outbox { OUTBOX_ROUNDS } else { 1 } {
+        for round in 1..=ROUNDS {
+            let indexes = Index::load(db).await?;
+            let frontier = Frontier::new(db, &indexes, scope.seeds, scope.exclusions).await?;
+            drop(indexes);
+            let new_people: Vec<PublicKey> = frontier
+                .keys
+                .into_iter()
+                .filter(|key| followed.insert(*key))
+                .collect();
+            let mut new_works: BTreeMap<PublicKey, Vec<Coordinate>> = BTreeMap::new();
+            for work in frontier.works {
+                if asked.insert(work.clone()) {
+                    new_works.entry(work.public_key).or_default().push(work);
+                }
+            }
+            let new_reported: Vec<PublicKey> = frontier
+                .reported
+                .into_iter()
+                .filter(|key| confirmed.insert(*key))
+                .collect();
+            if new_people.is_empty() && new_works.is_empty() && new_reported.is_empty() {
+                break;
+            }
+            eprintln!(
+                "round {round}: {} keys, the works of {} authors and {} reported keys to ask about",
+                new_people.len(),
+                new_works.len(),
+                new_reported.len()
+            );
+
             let mut lists = RelayLists::default();
-            let mut new_people = Vec::new();
             if outbox {
-                new_people.extend(people(db).await?);
-                new_people.retain(|key| followed.insert(*key));
                 // A relay list is replaced, not added to: the one in use can be of any age.
-                let relay_lists = || vec![Filter::new().kind(Kind::RelayList)];
-                let filters =
-                    |relay: &RelayUrl| run.by_authors(relay, &new_people, None, relay_lists);
+                let filters = |relay: &RelayUrl| run.by_keys(relay, &new_people, None, relay_lists);
                 run.ask_all("relay lists", filters).await?;
                 lists = RelayLists::load(db).await?;
+            }
 
+            let filters = |relay: &RelayUrl| run.by_keys(relay, &new_people, history, done_by);
+            run.ask_all("what they did", filters).await?;
+            if outbox {
                 let plan = Plan::new(&lists.write, &new_people, relays);
-                let theirs = || engagement_filters().into_iter().map(|(_, f)| f).collect();
                 let filters = |relay: &RelayUrl, keys: &[PublicKey]| {
-                    run.by_authors(relay, keys, run.history, theirs)
+                    run.by_keys(relay, keys, history, done_by)
                 };
                 let plan = run.spread("outbox", plan, filters).await?;
                 // A key whose relays all stayed silent gets its history asked for again.
                 reached.extend(new_people.iter().filter(|key| plan.reached(key)));
             }
 
-            let mut new_works: BTreeMap<PublicKey, Vec<Coordinate>> = BTreeMap::new();
-            for work in works(db).await? {
-                if asked.insert(work.clone()) {
-                    new_works.entry(work.public_key).or_default().push(work);
-                }
-            }
-            if new_people.is_empty() && new_works.is_empty() {
-                break;
-            }
-
             let filters = |relay: &RelayUrl| {
-                run.by_works(relay, new_works.values().flatten().collect(), untagged)
+                let mut requests = run.by_works(relay, new_works.values().flatten().collect());
+                requests.extend(run.by_reported(relay, &new_reported));
+                requests
             };
-            run.ask_all("replies and zaps", filters).await?;
-
+            run.ask_all("replies, zaps and reports", filters).await?;
             if outbox {
                 let plan = Plan::new(&lists.read, new_works.keys(), relays);
                 let filters = |relay: &RelayUrl, authors: &[PublicKey]| {
                     let works = authors.iter().flat_map(|key| &new_works[key]).collect();
-                    run.by_works(relay, works, inbox_filters)
+                    run.by_works(relay, works)
                 };
                 run.spread("inbox", plan, filters).await?;
             }
@@ -247,12 +355,16 @@ pub async fn run(
             outbox,
             synced_at: Some(started),
             relays: previous.relays.clone(),
+            explored: previous.explored.clone(),
             followed: reached,
             authors: previous.authors.clone(),
+            reported: previous.reported.clone(),
         };
+        covered.explored.extend(followed);
         covered
             .authors
             .extend(asked.iter().map(|work| work.public_key));
+        covered.reported.extend(confirmed);
         let failures = run.failures.borrow();
         let answered = relays.iter().filter(|relay| !failures.contains_key(relay));
         covered
@@ -262,6 +374,7 @@ pub async fn run(
     }
 
     let indexes = Index::load(db).await?;
+    let frontier = Frontier::new(db, &indexes, scope.seeds, scope.exclusions).await?;
     let people: Vec<PublicKey> = indexes
         .iter()
         .flat_map(|index| &index.authors)
@@ -273,6 +386,7 @@ pub async fn run(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
+    drop(indexes);
     let profiles = |keys: &[PublicKey]| -> Vec<Filter> {
         keys.chunks(AUTHORS_PER_REQUEST)
             .map(|batch| {
@@ -284,8 +398,10 @@ pub async fn run(
     };
     run.ask_all("profiles", |_| profiles(&people)).await?;
     if outbox {
+        // Only the relay lists of the keys that the crawl follows say where to go.
         let lists = RelayLists::load(db).await?;
-        let plan = Plan::new(&lists.write, &people, relays);
+        let listed = people.iter().filter(|key| frontier.keys.contains(key));
+        let plan = Plan::new(&lists.write, listed, relays);
         run.spread("profiles", plan, |_, keys| profiles(keys))
             .await?;
     }
@@ -315,54 +431,6 @@ pub async fn prune(db: &NostrLmdb, state: &Path, days: u64) -> Result<()> {
     }
     eprintln!("{deleted} events deleted");
     Ok(())
-}
-
-/// The keys to follow to their own relays: the authors of the stored works, whoever engaged
-/// with one, and the authors that the engagement names while their work is yet to be found.
-async fn people(db: &NostrLmdb) -> Result<BTreeSet<PublicKey>> {
-    let kinds = List::ALL.map(List::kind);
-    let mut people = BTreeSet::new();
-    for kind in kinds {
-        let author = |work: Event| {
-            people.insert(work.pubkey);
-        };
-        scan(db, Filter::new().kind(kind), author).await?;
-    }
-
-    for (_, kind, _) in ENGAGEMENT {
-        let engaged = |event: Event| {
-            if event.kind == Kind::ZapReceipt {
-                people.extend(zap_request(&event).map(|request| request.pubkey));
-            } else {
-                people.insert(event.pubkey);
-            }
-            let named = event
-                .tags
-                .iter()
-                .filter(|tag| ["a", "A"].contains(&tag.kind()))
-                .filter_map(|tag| Coordinate::from_kpi_format(tag.content()?).ok())
-                .filter(|work| kinds.contains(&work.kind));
-            people.extend(named.map(|work| work.public_key));
-        };
-        scan(db, Filter::new().kind(kind), engaged).await?;
-    }
-    Ok(people)
-}
-
-/// The stored works that others can engage with by address.
-async fn works(db: &NostrLmdb) -> Result<Vec<Coordinate>> {
-    let lists = List::ALL
-        .into_iter()
-        .filter(|list| *list != List::Reporters);
-    let mut works = Vec::new();
-    for kind in lists.map(List::kind) {
-        let address = |work: Event| {
-            let identifier = work.tags.identifier();
-            works.extend(identifier.map(|d| Coordinate::new(kind, work.pubkey).identifier(d)));
-        };
-        scan(db, Filter::new().kind(kind), address).await?;
-    }
-    Ok(works)
 }
 
 struct Run<'a> {
@@ -418,59 +486,66 @@ impl Run<'_> {
     }
 
     /// `filters` for each batch of `keys`, back to `history`, or only to the last sync for
-    /// the keys that it followed.
-    fn by_authors(
+    /// the keys that it asked this relay about already.
+    fn by_keys(
         &self,
         relay: &RelayUrl,
         keys: &[PublicKey],
         history: Option<Timestamp>,
-        filters: impl Fn() -> Vec<Filter>,
+        filters: impl Fn(&[PublicKey]) -> Vec<Filter>,
     ) -> Vec<Filter> {
-        let followed = |key: &PublicKey| self.previous.followed.contains(key);
+        let covered = match self.relays.contains(relay) {
+            true => &self.previous.explored,
+            false => &self.previous.followed,
+        };
+        let covered = |key: &PublicKey| covered.contains(key);
         let mut requests = Vec::new();
-        for (since, keys) in self.split(relay, keys.to_vec(), history, followed) {
+        for (since, keys) in self.split(relay, keys.to_vec(), history, covered) {
             for batch in keys.chunks(AUTHORS_PER_REQUEST) {
-                let by_them =
-                    |filter: Filter| bounded(filter.authors(batch.iter().copied()), since);
-                requests.extend(filters().into_iter().map(by_them));
-            }
-        }
-        requests
-    }
-
-    /// `filters` for each batch of `works`, asking only for what is new about the works of
-    /// the authors that the last sync asked about.
-    fn by_works(
-        &self,
-        relay: &RelayUrl,
-        works: Vec<&Coordinate>,
-        filters: impl Fn(&[&Coordinate]) -> Vec<Filter>,
-    ) -> Vec<Filter> {
-        let asked = |work: &&Coordinate| self.previous.authors.contains(&work.public_key);
-        let mut requests = Vec::new();
-        for (since, works) in self.split(relay, works, self.history, asked) {
-            for batch in batches(works) {
-                let about_them = filters(&batch).into_iter();
+                let about_them = filters(batch).into_iter();
                 requests.extend(about_them.map(|filter| bounded(filter, since)));
             }
         }
         requests
     }
 
+    /// What others did with each batch of `works`, asking only for what is new about the
+    /// works of the authors that the last sync asked about.
+    fn by_works(&self, relay: &RelayUrl, works: Vec<&Coordinate>) -> Vec<Filter> {
+        let asked = |work: &&Coordinate| self.previous.authors.contains(&work.public_key);
+        let mut requests = Vec::new();
+        for (since, works) in self.split(relay, works, self.history, asked) {
+            let batches = batches(works).into_iter();
+            requests.extend(batches.map(|batch| bounded(untagged(&batch), since)));
+        }
+        requests
+    }
+
+    /// The reports of anyone on each batch of `keys`: a reporter is rarely part of the
+    /// network, so its reports cannot be asked of it.
+    fn by_reported(&self, relay: &RelayUrl, keys: &[PublicKey]) -> Vec<Filter> {
+        let asked = |key: &PublicKey| self.previous.reported.contains(key);
+        let mut requests = Vec::new();
+        for (since, keys) in self.split(relay, keys.to_vec(), self.history, asked) {
+            let batches = keys.chunks(AUTHORS_PER_REQUEST);
+            let reports = |batch: &[PublicKey]| {
+                Filter::new()
+                    .kind(Kind::Reporting)
+                    .pubkeys(batch.iter().copied())
+            };
+            requests.extend(batches.map(|batch| bounded(reports(batch), since)));
+        }
+        requests
+    }
+
     /// Asks a relay of the command line, unless it failed too often. Returns how many events
     /// came and whether it answered to the end, and fails once every relay failed too often.
-    async fn ask(
-        &self,
-        relay: &RelayUrl,
-        name: &str,
-        filter: Filter,
-        progress: bool,
-    ) -> Result<(usize, bool)> {
+    async fn ask(&self, relay: &RelayUrl, name: &str, filter: Filter) -> Result<(usize, bool)> {
         if self.left_alone(relay) {
             return Ok((0, false));
         }
         let expected = too_long_for_some(&filter);
-        let (count, complete) = self.download(relay, name, filter, progress).await?;
+        let (count, complete) = self.download(relay, name, filter).await?;
         if !complete && !expected {
             let failed = {
                 let mut failures = self.failures.borrow_mut();
@@ -501,7 +576,7 @@ impl Run<'_> {
             let filters = filters(relay);
             let total = filters.len();
             let mut requests = stream::iter(filters)
-                .map(|filter| self.ask(relay, name, filter, false))
+                .map(|filter| self.ask(relay, name, filter))
                 .buffer_unordered(REQUESTS_PER_RELAY);
 
             let (mut done, mut count) = (0, 0);
@@ -590,7 +665,7 @@ impl Run<'_> {
             let mut requests = stream::iter(filters)
                 .map(|filter| async move {
                     let expected = too_long_for_some(&filter);
-                    let (events, complete) = self.download(relay, name, filter, false).await?;
+                    let (events, complete) = self.download(relay, name, filter).await?;
                     anyhow::Ok((events, complete || expected))
                 })
                 .buffer_unordered(REQUESTS_PER_RELAY);
@@ -609,42 +684,43 @@ impl Run<'_> {
         count
     }
 
-    /// Pages back through what a relay has for a filter. Returns how many events came, and
-    /// whether the relay answered every page. Fails when the store does.
+    /// Pages back through what a relay has for a filter, within the budget of each key or
+    /// work that it names. Returns how many events came, and whether the relay answered
+    /// every page. Fails when the store does.
     async fn download(
         &self,
         relay: &RelayUrl,
         name: &str,
-        filter: Filter,
-        progress: bool,
+        mut filter: Filter,
     ) -> Result<(usize, bool)> {
-        let mut until: Option<Timestamp> = None;
+        let mut cursor = Cursor::default();
+        let mut spent = Spent::default();
         let mut seen: HashSet<EventId> = HashSet::new();
 
         let complete = loop {
             let mut page = filter.clone().limit(PAGE_SIZE);
-            if let Some(until) = until {
+            if let Some(until) = cursor.until {
                 page = page.until(until);
             }
 
             let (events, answered) = self.page(relay, name, page).await;
+            let size = events.len();
+            let oldest = events.iter().map(|event| event.created_at).min();
             let mut fresh = 0;
             for event in events {
-                until = Some(until.map_or(event.created_at, |u| u.min(event.created_at)));
                 if !seen.insert(event.id) {
                     continue;
                 }
                 fresh += 1;
-                let stored = self.db.save_event(&event).await;
-                stored.with_context(|| format!("could not store {}", event.id))?;
+                spent.charge(&filter, &event);
+                if reads(&event) {
+                    let stored = self.db.save_event(&event).await;
+                    stored.with_context(|| format!("could not store {}", event.id))?;
+                }
             }
 
-            // `until` is inclusive, so the last page always repeats its oldest events.
-            if fresh == 0 {
+            if !cursor.advance(size, oldest, fresh) || !spent.trim(&mut filter) {
                 break answered;
-            }
-            if progress {
-                eprintln!("{relay} {name}: {} events", seen.len());
             }
         };
 
@@ -697,7 +773,7 @@ mod tests {
     async fn asks_only_for_what_came_since_the_last_sync_about_the_keys_it_followed() -> Result<()>
     {
         let (path, db) = temporary_store().await?;
-        let [ann, bob] = std::array::from_fn(|_| Keys::generate().public_key());
+        let [ann, bob, carl] = std::array::from_fn(|_| Keys::generate().public_key());
         let url = |relay: &str| RelayUrl::parse(relay).unwrap();
         let [answered, failed, listed] =
             ["answered", "failed", "listed"].map(|name| url(&format!("wss://{name}.example")));
@@ -709,6 +785,7 @@ mod tests {
                 (answered.clone(), at(10 * day)),
                 (failed.clone(), at(6 * day)),
             ]),
+            explored: BTreeSet::from([ann, carl]),
             followed: BTreeSet::from([ann]),
             ..State::default()
         };
@@ -722,8 +799,7 @@ mod tests {
             unreachable: RefCell::default(),
         };
         let asked = |relay: &RelayUrl, history| -> Vec<(Vec<PublicKey>, Option<Timestamp>)> {
-            let notes = || vec![Filter::new().kind(Kind::TextNote)];
-            let filters = run.by_authors(relay, &[ann, bob], history, notes);
+            let filters = run.by_keys(relay, &[ann, bob], history, relay_lists);
             let authors = |filter: &Filter| filter.authors.clone().unwrap().into_iter().collect();
             filters.iter().map(|f| (authors(f), f.since)).collect()
         };
@@ -750,6 +826,14 @@ mod tests {
             asked(&answered, None),
             [(vec![ann], Some(at(9 * day))), (vec![bob], None)]
         );
+
+        // None of Carl's own relays answered the last sync: only they are asked for his history.
+        let asked = |relay: &RelayUrl| -> Vec<Option<Timestamp>> {
+            let filters = run.by_keys(relay, &[carl], run.history, relay_lists);
+            filters.iter().map(|filter| filter.since).collect()
+        };
+        assert_eq!(asked(&answered), [Some(at(9 * day))]);
+        assert_eq!(asked(&listed), [Some(at(2 * day))]);
 
         drop(db);
         std::fs::remove_dir_all(path)?;
@@ -845,8 +929,140 @@ mod tests {
         assert_eq!(batches[1], [&fits]);
         assert_eq!(batches[2], [&long]);
         // Only the request for the long address may be refused without the relay being at fault.
-        let refusable = |batch| inbox_filters(batch).iter().all(too_long_for_some);
-        assert!(!untagged(&batches[1]).iter().any(too_long_for_some));
-        assert!(!refusable(&batches[1]) && refusable(&batches[2]));
+        assert!(!too_long_for_some(&untagged(&batches[1])));
+        assert!(too_long_for_some(&untagged(&batches[2])));
+    }
+
+    #[tokio::test]
+    async fn names_keys_of_the_network_or_their_works_in_every_request() -> Result<()> {
+        let (path, db) = temporary_store().await?;
+        let [ann, spammer] = std::array::from_fn(|_| Keys::generate().public_key());
+        let work = Coordinate::new(Kind::LongFormTextNote, ann).identifier("why");
+        let relay = RelayUrl::parse("wss://relay.example")?;
+        let previous = State::default();
+        let run = Run {
+            client: &Client::default(),
+            db: &db,
+            relays: std::slice::from_ref(&relay),
+            history: None,
+            previous: &previous,
+            failures: RefCell::default(),
+            unreachable: RefCell::default(),
+        };
+
+        let named = |filter: &Filter, tag| filter.generic_tags.get(&tag).cloned();
+        let by_keys = run.by_keys(&relay, &[ann], None, done_by);
+        let (zaps, signed) = by_keys.split_last().unwrap();
+        let authors = Some(BTreeSet::from([ann]));
+        assert!(signed.iter().all(|filter| filter.authors == authors));
+        let sender = Some(BTreeSet::from([ann.to_hex()]));
+        assert_eq!(named(zaps, SingleLetterTag::UPPERCASE_P), sender);
+        assert_eq!(zaps.kinds, Some(BTreeSet::from([Kind::ZapReceipt])));
+
+        let by_works = run.by_works(&relay, vec![&work]);
+        let works = Some(BTreeSet::from([work.to_string()]));
+        assert_eq!(by_works.len(), 1);
+        assert_eq!(named(&by_works[0], SingleLetterTag::LOWERCASE_A), works);
+
+        let by_reported = run.by_reported(&relay, &[spammer]);
+        let reported = Some(BTreeSet::from([spammer.to_hex()]));
+        assert_eq!(by_reported.len(), 1);
+        assert_eq!(
+            named(&by_reported[0], SingleLetterTag::LOWERCASE_P),
+            reported
+        );
+        assert_eq!(
+            by_reported[0].kinds,
+            Some(BTreeSet::from([Kind::Reporting]))
+        );
+
+        drop(db);
+        std::fs::remove_dir_all(path)?;
+        Ok(())
+    }
+
+    #[test]
+    fn goes_on_without_the_key_or_the_work_that_went_over_its_budget() -> Result<()> {
+        let (flooder, quiet) = (Keys::generate(), Keys::generate());
+        let note = |keys: &Keys, tags: Vec<Tag>| {
+            EventBuilder::new(Kind::TextNote, "")
+                .tags(tags)
+                .finalize(keys)
+        };
+
+        let mut filter = Filter::new().authors([flooder.public_key(), quiet.public_key()]);
+        let mut spent = Spent::default();
+        spent.charge(&filter, &note(&quiet, Vec::new())?);
+        let flood = note(&flooder, Vec::new())?;
+        for _ in 0..BUDGET - 1 {
+            spent.charge(&filter, &flood);
+        }
+        assert!(spent.trim(&mut filter));
+        assert_eq!(filter.authors.as_ref().map(BTreeSet::len), Some(2));
+        spent.charge(&filter, &flood);
+        assert!(spent.trim(&mut filter));
+        assert_eq!(filter.authors, Some(BTreeSet::from([quiet.public_key()])));
+
+        // A request by work charges the works, whoever signed what names them.
+        let work = |identifier: &str| {
+            Coordinate::new(Kind::LongFormTextNote, quiet.public_key()).identifier(identifier)
+        };
+        let (flooded, other) = (work("flooded"), work("other"));
+        let mut filter = untagged(&[&flooded, &other]);
+        let mut spent = Spent::default();
+        let about = |work: &Coordinate| Tag::parse(["a", &work.to_string()]);
+        // Naming a work twice in an event does not charge it twice.
+        let flood = note(&flooder, vec![about(&flooded)?, about(&flooded)?])?;
+        for _ in 0..BUDGET {
+            assert!(spent.trim(&mut filter));
+            spent.charge(&filter, &flood);
+        }
+        assert!(spent.trim(&mut filter));
+        let left = filter.generic_tags[&SingleLetterTag::LOWERCASE_A].clone();
+        assert_eq!(left, BTreeSet::from([other.to_string()]));
+
+        // Once nothing is left to ask, the filter must not be sent: it would ask for everything.
+        let mut filter = untagged(&[&flooded]);
+        assert!(!spent.trim(&mut filter));
+
+        // Most zaps go to notes: such a receipt counts against its sender without being stored.
+        let zap = |tags: Vec<Tag>| {
+            EventBuilder::new(Kind::ZapReceipt, "")
+                .tags(tags)
+                .finalize(&flooder)
+        };
+        assert!(reads(&zap(vec![about(&other)?])?));
+        assert!(!reads(&zap(vec![Tag::event(EventId::from_byte_array(
+            [0; 32]
+        ))])?));
+        assert!(reads(&note(&quiet, Vec::new())?));
+        Ok(())
+    }
+
+    #[test]
+    fn steps_over_a_second_that_holds_more_than_a_page() {
+        let mut cursor = Cursor::default();
+        assert!(cursor.advance(500, Some(at(90)), 500));
+        assert_eq!(cursor.until, Some(at(90)));
+        // The second 90 fills the page: 300 more of its events, then the same page again.
+        assert!(cursor.advance(500, Some(at(90)), 300));
+        assert!(cursor.advance(500, Some(at(90)), 0));
+        assert_eq!(cursor.until, Some(at(89)));
+        assert!(cursor.advance(120, Some(at(40)), 120));
+        assert_eq!(cursor.until, Some(at(40)));
+        // The page after the last one only repeats the oldest events.
+        assert!(!cursor.advance(2, Some(at(40)), 0));
+
+        // A relay that sends the same page whatever is asked does not hold the sync forever.
+        let mut deaf = Cursor::default();
+        assert!(deaf.advance(500, Some(at(90)), 500));
+        assert!(deaf.advance(500, Some(at(90)), 0));
+        assert!(!deaf.advance(500, Some(at(90)), 0));
+
+        let mut empty = Cursor::default();
+        assert!(!empty.advance(0, None, 0));
+        let mut single = Cursor::default();
+        assert!(single.advance(1, Some(at(90)), 1));
+        assert!(!single.advance(1, Some(at(90)), 0));
     }
 }

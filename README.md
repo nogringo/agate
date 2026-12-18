@@ -46,7 +46,7 @@ Agate does not replace a follow-based web of trust: keep yours for the home feed
 
 The first step is the article authors list: build it, read it by hand, and measure how many legitimate comments a web of trust hides compared with Agate.
 
-A first draft of that list can be built today, and one of every other list with `--list`: `specs`, `themes`, `repos`, `wiki`, `apps` and `reporters`. The lists start from seeds, a few keys you choose: write them in `seeds.txt`, one npub or hex key per line, before you build a list.
+A first draft of that list can be built today, and one of every other list with `--list`: `specs`, `themes`, `repos`, `wiki`, `apps` and `reporters`. The lists start from seeds, a few keys you choose: write them in `seeds.txt`, one npub or hex key per line, before the first `sync`.
 
 ```sh
 cargo run --release -- sync --days 30
@@ -61,9 +61,17 @@ cargo run --release -- authors --list apps
 cargo run --release -- authors --list reporters
 ```
 
-`sync` downloads articles (`kind:30023`), specs (`kind:30817`), themes (`kind:36767`), git repositories (`kind:30617`), wiki articles (`kind:30818`), apps (`kind:32267`) and what others did with them into a local store: NIP-22 comments, `kind:1` notes that reference them, reactions and zap receipts. A zap counts for the key that signed the zap request inside the receipt. For a repository, the issues, patches and pull requests that others send to it (NIP-34) count too. It also downloads reports (`kind:1984`).
+`sync` crawls from the seeds into a local store, the way a search engine goes from page to page. It never asks a relay for everything of a kind: anyone can publish an article or a report, so what a relay holds grows with what spammers send it. Every request names keys that the seeds reach, or their works.
 
-`sync` first asks a few relays, `--relay` to choose them, for everything of these kinds. It then follows the outbox model (NIP-65): it reads the relay list (`kind:10002`) of every key it knows, asks the write relays of each key for its works and its engagement, and the read relays of each author for what others did with its works. What comes back names new keys and new works, so it goes around a few times. An author who publishes on none of the first relays is found as soon as a known key engaged with its work. The relays shared by the most keys are asked first, and a key is left alone once three of its relays answered. `--no-outbox` keeps to the first relays.
+For each key of the network, `sync` asks what the key signed. Its works: articles (`kind:30023`), specs (`kind:30817`), themes (`kind:36767`), git repositories (`kind:30617`), wiki articles (`kind:30818`) and apps (`kind:32267`). Its reports (`kind:1984`). And what it did with the works of others: NIP-22 comments, reactions that carry a `k` tag, the issues, patches and pull requests it sent to a repository (NIP-34), and the zaps it sent. A zap receipt is signed by the wallet service, so it is asked for by the `P` tag that names the sender, and it counts for the key that signed the zap request inside. Most zaps go to notes: such a receipt is not stored. The authors that this engagement names are followed in turn, one step further from the seeds each round. A sync stops after ten rounds, and the next one takes over.
+
+The rest cannot be asked of the key that did it, so `sync` asks for it by work, for the works of the keys it follows: `kind:1` notes that reference a work, reactions without a `k` tag, and zap receipts that do not name their sender. In the same way, `sync` asks for every report on the keys that the network reported, since most reporters are not part of the network.
+
+Each key, each work and each reported key brings back at most 2,000 events per request: past that, the request goes on without it. A flood only costs the key or the work that it is about.
+
+`sync` asks a few relays about every key it follows, `--relay` to choose them, then follows the outbox model (NIP-65): it reads the relay list (`kind:10002`) of each of these keys, asks the write relays of the key for what it signed, and the read relays of each author for the replies and the zaps. Only the keys it follows send it to a relay. An author who publishes on none of the first relays is found as soon as a key of the network engaged with its work. The relays shared by the most keys are asked first, and a key is left alone once three of its relays answered. `--no-outbox` keeps to the first relays.
+
+The store holds what the seeds reach, and nothing of a key that was taken out by hand comes in after that. With new seeds, the next `sync` follows them through their whole history.
 
 The first `sync` goes back through the whole history, or through the last `--days` days. It writes down what it covered in `sync.json`, next to the store, and the next ones only ask for what came since, with a day of margin: only the keys and the works met for the first time get their history asked for. A relay that failed is asked again from the last sync it answered. `--full` asks for everything again, and so does a `--days` that reaches further back than the last sync.
 
@@ -91,6 +99,8 @@ npub1... engagement # stays listed, but keeps bringing spammers in
 A git developer is someone who announced a repository that others work with: the people who only send patches belong to the lists of people who engage. An app is a software application event (`kind:32267`), not a NIP-89 handler (`kind:31990`): most of those announce a DVM or a short-lived service.
 
 Not done yet: the halo and the lists of people who engage. Until the halo is there, the people who only read count for no one, which leaves out the authors that only they engaged with. Gaps remain. Two keys that each got a single engagement, from two parts of the network, bring in together every key they both engage with, which takes an exclusion to undo. A key that repeats the reports of two others is confirmed by them. Any engagement but a `-` reaction counts, a comment that calls the work spam included, and so does an answer to someone else in the comments under a work. An engagement that was deleted still counts, since `sync` does not download deletions.
+
+The crawl has gaps of its own. An author is found when a key of the network comments on its work, reacts to it with a `k` tag, zaps it with a receipt that names the sender, or sends it an issue, a patch or a pull request: a `kind:1` reply counts once the author is known, but does not find it. The authors that no key of the network engaged with are not downloaded, so `review` no longer shows them. A key of the network brings in every author it engages with, each with its own budget, until someone takes it out. And a flood of replies on a work, or of reports on a key, pushes the older ones out of the 2,000 that are read.
 
 ## Website
 

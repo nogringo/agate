@@ -1,6 +1,7 @@
 mod authors;
 mod exclusions;
 mod files;
+mod frontier;
 mod index;
 mod list;
 mod network;
@@ -47,9 +48,10 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Download the works of every list, the engagement around them, and reports
+    /// Crawl from the seeds: download what the keys they reach signed, and what others
+    /// did with their works
     Sync {
-        /// Relay to read everything from (repeatable)
+        /// Relay to ask about every key that the seeds reach (repeatable)
         #[arg(long = "relay", default_values = DEFAULT_RELAYS)]
         relays: Vec<RelayUrl>,
 
@@ -146,7 +148,16 @@ async fn main() -> Result<()> {
         } => {
             let _lock = files::lock(&cli.db.join("sync.lock"))?;
             let state = cli.db.join("sync.json");
-            let sync = sync::run(&db, &state, &relays, !no_outbox, days, full, profiles_only);
+            let scope = sync::Scope {
+                relays: &relays,
+                seeds: &seeds::load(&cli.seeds)?,
+                exclusions: &Exclusions::load(&cli.exclusions)?,
+                outbox: !no_outbox,
+                days,
+                full,
+                profiles_only,
+            };
+            let sync = sync::run(&db, &state, &scope);
             match timeout {
                 Some(minutes) => tokio::time::timeout(Duration::from_secs(minutes * 60), sync)
                     .await

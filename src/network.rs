@@ -72,6 +72,16 @@ impl Network {
         }
     }
 
+    pub fn keys(&self) -> impl Iterator<Item = &PublicKey> {
+        self.positions.keys()
+    }
+
+    /// Whether the engagement of `key` counts for someone: it belongs to the network and
+    /// was not silenced by hand.
+    pub fn hears(&self, key: &PublicKey) -> bool {
+        self.positions.contains_key(key) && !self.unheard.contains(key)
+    }
+
     /// Sorts the keys that engaged with `author`, and counts up to `most` independent ones.
     pub fn support(
         &self,
