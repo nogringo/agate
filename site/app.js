@@ -8,7 +8,7 @@ const LISTS = [
   { id: "repos", title: "Git developers", one: "Git developer", who: "Developer", a: "a repository", work: "repository", works: "repositories" },
   { id: "wiki", title: "Wiki authors", one: "Wiki author", who: "Author", a: "a wiki article", work: "wiki article", works: "wiki articles" },
   { id: "apps", title: "App developers", one: "App developer", who: "Developer", a: "an app", work: "app", works: "apps" },
-  { id: "reports", title: "Reporters", one: "Reporter", who: "Reporter", a: "a report", work: "report", works: "reports", engaged: "confirmed", counted: "of the network confirming their reports", aside: "that are not part of the network" },
+  { id: "reports", title: "Reporters", one: "Reporter", who: "Reporter", a: "a report", work: "report", works: "reports", engaged: "confirmed", counted: "of the network confirming their reports", aside: "that are part of the network only through them" },
 ];
 // Same order as ACTIONS in src/index.rs.
 const ACTIONS = [
@@ -107,6 +107,7 @@ function member(list, keys, raw) {
     engagers,
     counts: ACTIONS.map((_, action) => engagers.filter((e) => e.actions.has(action)).length),
     uncounted: raw.uncounted ?? 0,
+    outside: raw.outside ?? 0,
     latest: raw.engagement.at(-1)?.at ?? 0,
   };
   made.person.on.set(list.id, made);
@@ -377,6 +378,7 @@ function membership(made) {
           `${count(engagers.length, "other key", "other keys")} ${list.engaged ?? "engaged with"} ${fmt(engaged)} of ${count(made.workCount, list.work, list.works)}.`,
         ),
         made.uncounted > 0 && h("p", { class: "caption" }, `Not counted: ${count(made.uncounted, "key", "keys")} ${list.aside ?? "that are not part of the network, or only through them"}.`),
+        made.outside > 0 && h("p", { class: "caption" }, `Not counted: ${count(made.outside, "confirmation", "confirmations")} from keys that are not part of the network.`),
         h(
           "ul",
           { class: "legend" },

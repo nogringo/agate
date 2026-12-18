@@ -94,7 +94,7 @@ npub1... # spam, taken out with what it brought in
 npub1... engagement # stays listed, but keeps bringing spammers in
 ```
 
-`--list reporters` builds the reporters list. A report is confirmed when another key reports the same person, whatever the note or the reason, and a reporter needs two independent keys to confirm its reports. Reports cost nothing and anyone can repeat one, so they bring no one into the network: the key that confirms must belong to it already, as a seed or through the engagement its own work got.
+`--list reporters` builds the reporters list. A report is confirmed when another key reports the same person, whatever the note or the reason, and a reporter needs two independent keys to confirm its reports. Reports cost nothing and anyone can repeat one, so they bring no one into the network: the key that confirms must belong to it already, as a seed or through the engagement its own work got. The reports of the other keys are only counted, once per report they repeat: a key that repeats two reports of the same reporter counts twice.
 
 A git developer is someone who announced a repository that others work with: the people who only send patches belong to the lists of people who engage. An app is a software application event (`kind:32267`), not a NIP-89 handler (`kind:31990`): most of those announce a DVM or a short-lived service.
 

@@ -102,10 +102,11 @@ impl List {
         }
     }
 
-    /// The keys that do not count.
+    /// The keys that do not count. A report that a key outside the network confirms only
+    /// keeps a count of it.
     pub fn set_aside(self) -> &'static str {
         match self {
-            List::Reporters => "Not in the network",
+            List::Reporters => "Own group",
             _ => "Not in the network, or own group",
         }
     }

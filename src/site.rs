@@ -54,6 +54,13 @@ struct Member {
     engagement: Vec<Act>,
     /// Keys that engaged without counting: not part of the network, or the member's own group.
     uncounted: usize,
+    /// Confirmations by keys outside the network, one per report and key.
+    #[serde(skip_serializing_if = "is_zero")]
+    outside: usize,
+}
+
+fn is_zero(count: &usize) -> bool {
+    *count == 0
 }
 
 #[derive(Serialize)]
@@ -178,6 +185,7 @@ fn member(
         shown,
         engagement,
         uncounted: author.uncounted().len(),
+        outside: author.outside,
     })
 }
 

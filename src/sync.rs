@@ -285,8 +285,8 @@ pub async fn run(db: &NostrLmdb, state: &Path, scope: &Scope<'_>) -> Result<()> 
             (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
         let mut reached = previous.followed.clone();
         for round in 1..=ROUNDS {
-            let indexes = Index::load(db).await?;
-            let frontier = Frontier::new(db, &indexes, scope.seeds, scope.exclusions).await?;
+            let (indexes, network) = Index::load(db, scope.seeds, scope.exclusions).await?;
+            let frontier = Frontier::new(db, &indexes, &network, scope.exclusions).await?;
             drop(indexes);
             let new_people: Vec<PublicKey> = frontier
                 .keys
@@ -373,8 +373,8 @@ pub async fn run(db: &NostrLmdb, state: &Path, scope: &Scope<'_>) -> Result<()> 
         files::replace(state, &serde_json::to_vec(&covered)?)?;
     }
 
-    let indexes = Index::load(db).await?;
-    let frontier = Frontier::new(db, &indexes, scope.seeds, scope.exclusions).await?;
+    let (indexes, network) = Index::load(db, scope.seeds, scope.exclusions).await?;
+    let frontier = Frontier::new(db, &indexes, &network, scope.exclusions).await?;
     let people: Vec<PublicKey> = indexes
         .iter()
         .flat_map(|index| &index.authors)

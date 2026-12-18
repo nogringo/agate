@@ -81,6 +81,9 @@ pub struct Author {
     pub engagement: Vec<Engagement>,
     /// Engagement from outside the network, or from the author's own group.
     pub set_aside: Vec<Engagement>,
+    /// Confirmations by keys outside the network, one per report and key. Anyone can sign
+    /// as many as they like, so they are counted and not kept.
+    pub outside: usize,
     /// How many of the keys that count the seeds reach by chains that share no key, up to
     /// what the list asks for.
     pub independent: usize,
@@ -91,9 +94,14 @@ impl Author {
         self.engagement.iter().map(|e| e.engager).collect()
     }
 
-    /// The keys that engaged without counting.
+    /// The keys that engaged without counting, but for the ones behind `outside`.
     pub fn uncounted(&self) -> BTreeSet<PublicKey> {
         self.set_aside.iter().map(|e| e.engager).collect()
+    }
+
+    /// How much engagement does not count: keys, and confirmations from outside the network.
+    pub fn not_counted(&self) -> usize {
+        self.uncounted().len() + self.outside
     }
 
     pub fn engagers_by(&self, action: usize) -> BTreeSet<PublicKey> {
@@ -128,14 +136,13 @@ impl Index {
     /// One index per list, in the order of `List::ALL`. They are built together because
     /// the network that the seeds reach runs across every list.
     pub async fn all(db: &NostrLmdb, rules: &Rules) -> Result<Vec<Self>> {
-        let mut indexes = Self::load(db).await?;
+        let (mut indexes, network) = Self::load(db, &rules.seeds, &rules.exclusions).await?;
         for index in &mut indexes {
             index.min_engagers = rules.min_engagers;
             let excluded = &rules.exclusions.keys;
             index.authors.retain(|pubkey, _| !excluded.contains(pubkey));
         }
 
-        let network = Network::new(&rules.seeds, Self::ties(&indexes), &rules.exclusions);
         for index in &mut indexes {
             for (pubkey, author) in &mut index.authors {
                 let support = network.support(pubkey, &author.engagers(), rules.min_engagers);
@@ -151,7 +158,7 @@ impl Index {
     /// Who engaged with whose work, the engager first. A report costs nothing and anyone can
     /// repeat it, so reports bring no one into the network: the key that confirms one has
     /// to be part of it already.
-    pub fn ties(indexes: &[Self]) -> impl Iterator<Item = [PublicKey; 2]> {
+    fn ties(indexes: &[Self]) -> impl Iterator<Item = [PublicKey; 2]> {
         let earned = indexes.iter().filter(|index| index.list != List::Reporters);
         earned.flat_map(|index| {
             index
@@ -169,24 +176,28 @@ impl Index {
             .expect("every list has an index"))
     }
 
-    /// Every other key's engagement, before any of it is set aside. Each kind of event is
-    /// read once for all the lists, and only what the lists show is kept.
-    pub async fn load(db: &NostrLmdb) -> Result<Vec<Self>> {
-        let mut indexes = Vec::new();
-        for list in List::ALL {
-            let mut index = Self {
+    /// Every other key's engagement, before any of it is set aside, and the network it
+    /// draws from the seeds. Each kind of event is read once for all the lists, and only
+    /// what the lists show is kept. The reports come last: which ones are kept depends on
+    /// the network, and they add nothing to it.
+    pub async fn load(
+        db: &NostrLmdb,
+        seeds: &[PublicKey],
+        exclusions: &Exclusions,
+    ) -> Result<(Vec<Self>, Network)> {
+        let mut indexes: Vec<Self> = List::ALL
+            .into_iter()
+            .map(|list| Self {
                 list,
                 min_engagers: 0,
                 ids: HashMap::new(),
                 authors: BTreeMap::new(),
                 events: [0; ACTIONS.len()],
-            };
-            if list == List::Reporters {
-                index.load_reports(db).await?;
-            } else {
-                index.load_works(db).await?;
-            }
-            indexes.push(index);
+            })
+            .collect();
+        let reports = |index: &&mut Self| index.list == List::Reporters;
+        for index in indexes.iter_mut().filter(|index| !reports(index)) {
+            index.load_works(db).await?;
         }
 
         for (action, kind, tags) in ENGAGEMENT {
@@ -206,7 +217,12 @@ impl Index {
             };
             scan(db, Filter::new().kind(kind), credit).await?;
         }
-        Ok(indexes)
+
+        let network = Network::new(seeds, Self::ties(&indexes), exclusions);
+        for index in indexes.iter_mut().filter(reports) {
+            index.load_reports(db, &network).await?;
+        }
+        Ok((indexes, network))
     }
 
     async fn load_works(&mut self, db: &NostrLmdb) -> Result<()> {
@@ -236,18 +252,21 @@ impl Index {
     }
 
     /// NIP-56. A reporter's works are its reports, one per key it reported, and the
-    /// engagement with a report is every other key's report on that same key.
-    async fn load_reports(&mut self, db: &NostrLmdb) -> Result<()> {
-        let mut reported: BTreeMap<PublicKey, BTreeMap<PublicKey, Event>> = BTreeMap::new();
-        let keep_first = |report: Event| {
-            for tag in report.tags.iter().filter(|tag| tag.kind() == "p") {
+    /// engagement with a report is every other key's report on that same key. A key that
+    /// the network does not hear confirms no one, and there can be any number of them, so
+    /// each reporter only gets a count of those.
+    async fn load_reports(&mut self, db: &NostrLmdb, network: &Network) -> Result<()> {
+        let mut reported: BTreeMap<PublicKey, BTreeMap<PublicKey, Report>> = BTreeMap::new();
+        let keep_first = |event: Event| {
+            let report = Report::of(&event);
+            for tag in event.tags.iter().filter(|tag| tag.kind() == "p") {
                 let Some(key) = tag.content().and_then(|key| PublicKey::from_hex(key).ok()) else {
                     continue;
                 };
-                if key == report.pubkey {
+                if key == event.pubkey {
                     continue;
                 }
-                let first = reported.entry(key).or_default().entry(report.pubkey);
+                let first = reported.entry(key).or_default().entry(event.pubkey);
                 first
                     .and_modify(|first| {
                         if (report.created_at, report.id) < (first.created_at, first.id) {
@@ -262,6 +281,10 @@ impl Index {
         for (key, reports) in &reported {
             let npub = key.to_bech32()?;
             self.events[CONFIRMATION] += if reports.len() > 1 { reports.len() } else { 0 };
+            let heard: Vec<(&PublicKey, &Report)> = reports
+                .iter()
+                .filter(|(reporter, _)| network.hears(reporter))
+                .collect();
             for (reporter, report) in reports {
                 // Reports have no address: this one only tells a reporter's works apart.
                 let work = Coordinate::new(Kind::Reporting, *reporter).identifier(key.to_hex());
@@ -270,21 +293,24 @@ impl Index {
                     work.clone(),
                     Work {
                         id: report.id,
-                        title: Some(format!("{}: {}...", reason(report), &npub[..12])),
+                        title: Some(format!("{}: {}...", report.reason, &npub[..12])),
                         created_at: report.created_at,
                     },
                 );
-                let confirmations = reports.iter().filter(|(other, _)| *other != reporter);
+                let confirmations = heard.iter().filter(|(other, _)| *other != reporter);
+                let before = author.engagement.len();
                 author
                     .engagement
                     .extend(confirmations.map(|(other, confirmation)| Engagement {
                         action: CONFIRMATION,
-                        engager: *other,
+                        engager: **other,
                         work: work.clone(),
                         proof: confirmation.id,
                         text: String::new(),
                         created_at: confirmation.created_at,
                     }));
+                let kept = author.engagement.len() - before;
+                author.outside += reports.len() - 1 - kept;
             }
         }
         Ok(())
@@ -312,11 +338,11 @@ impl Index {
             .authors
             .iter()
             .filter(|(_, author)| {
-                let engaged = author.engagers().len() + author.uncounted().len();
+                let engaged = author.engagers().len() + author.not_counted();
                 author.independent < self.min_engagers && engaged >= self.min_engagers
             })
             .collect();
-        left_out.sort_by_key(|(_, author)| std::cmp::Reverse(author.uncounted().len()));
+        left_out.sort_by_key(|(_, author)| std::cmp::Reverse(author.not_counted()));
         left_out
     }
 
@@ -380,6 +406,27 @@ fn said(action: usize, signed: &Event) -> String {
         _ => signed.content.clone(),
     }
 }
+
+/// What is kept of a report, once for each key it reports.
+#[derive(Clone)]
+struct Report {
+    id: EventId,
+    created_at: Timestamp,
+    reason: String,
+}
+
+impl Report {
+    fn of(event: &Event) -> Self {
+        Self {
+            id: event.id,
+            created_at: event.created_at,
+            reason: reason(event).chars().take(REASON_CHARS).collect(),
+        }
+    }
+}
+
+/// The report types of NIP-56 are one word long.
+const REASON_CHARS: usize = 32;
 
 /// The report type, which NIP-56 puts third in the tag of what is reported.
 fn reason(report: &Event) -> &str {
@@ -475,7 +522,7 @@ mod tests {
             db.save_event(event).await?;
         }
 
-        let lists = Index::load(&db).await?;
+        let (lists, _) = Index::load(&db, &[], &Exclusions::default()).await?;
         let of = |list| lists.iter().find(|index| index.list == list).unwrap();
         let themes = of(List::Themes);
         assert_eq!(themes.authors.len(), 1);
@@ -525,7 +572,7 @@ mod tests {
             db.save_event(event).await?;
         }
 
-        let lists = Index::load(&db).await?;
+        let (lists, _) = Index::load(&db, &[], &Exclusions::default()).await?;
         let of = |list| lists.iter().find(|index| index.list == list).unwrap();
         let repos = of(List::Repos);
         let developer = &repos.authors[&maintainer.public_key()];
@@ -657,6 +704,56 @@ mod tests {
 
         drop(db);
         std::fs::remove_dir_all(path)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn counts_the_reports_from_outside_the_network_without_keeping_them() -> Result<()> {
+        const FLOOD: usize = 300;
+        let [seed, ann, victim, other_victim] = std::array::from_fn(|_| Keys::generate());
+        let flood: Vec<Keys> = (0..FLOOD).map(|_| Keys::generate()).collect();
+        let by_ann = theme(&ann)?;
+        let confirmation = report(&ann, &victim)?;
+        let mut events = vec![like(&seed, &by_ann)?, by_ann, confirmation.clone()];
+        for puppet in &flood {
+            events.push(report(puppet, &victim)?);
+            events.push(report(puppet, &other_victim)?);
+        }
+        let (path, db) = store(&events.iter().collect::<Vec<_>>()).await?;
+
+        let reporters = Index::build(&db, List::Reporters, &rules(&[&seed], 1)).await?;
+        assert_eq!(reporters.authors.len(), FLOOD + 1);
+        assert_eq!(reporters.events[CONFIRMATION], 2 * FLOOD + 1);
+        // Each puppet keeps what Ann signed, and a count of what the others did.
+        let kept = |author: &Author| author.engagement.len() + author.set_aside.len();
+        assert_eq!(reporters.authors.values().map(kept).sum::<usize>(), FLOOD);
+        for puppet in &flood {
+            let puppet = &reporters.authors[&puppet.public_key()];
+            let proofs: Vec<EventId> = puppet.engagement.iter().map(|e| e.proof).collect();
+            assert_eq!(proofs, [confirmation.id]);
+            assert_eq!(puppet.outside, 2 * (FLOOD - 1));
+        }
+        let left_out = &reporters.authors[&ann.public_key()];
+        assert_eq!((kept(left_out), left_out.outside), (0, FLOOD));
+        assert_eq!(
+            keys(reporters.left_out()),
+            BTreeSet::from([ann.public_key()])
+        );
+        assert_eq!(reporters.members().len(), FLOOD);
+
+        drop(db);
+        std::fs::remove_dir_all(path)?;
+        Ok(())
+    }
+
+    #[test]
+    fn cuts_a_reason_that_every_reported_key_would_keep_a_copy_of() -> Result<()> {
+        let reporter = Keys::generate();
+        let reported = Keys::generate().public_key().to_hex();
+        let long = EventBuilder::new(Kind::Reporting, "")
+            .tag(Tag::parse(["p", &reported, &"spam".repeat(1_000)])?)
+            .finalize(&reporter)?;
+        assert_eq!(Report::of(&long).reason.len(), REASON_CHARS);
         Ok(())
     }
 

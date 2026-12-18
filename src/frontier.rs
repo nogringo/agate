@@ -26,12 +26,11 @@ impl Frontier {
     pub async fn new(
         db: &NostrLmdb,
         indexes: &[Index],
-        seeds: &[PublicKey],
+        network: &Network,
         exclusions: &Exclusions,
     ) -> Result<Self> {
-        let network = Network::new(seeds, Index::ties(indexes), exclusions);
         let mut keys: BTreeSet<PublicKey> = network.keys().copied().collect();
-        let named = named(db, &network).await?;
+        let named = named(db, network).await?;
         keys.extend(named.difference(&exclusions.keys));
 
         let (mut works, mut reported) = (Vec::new(), BTreeSet::new());
@@ -202,8 +201,8 @@ mod tests {
 
         let mut exclusions = Exclusions::default();
         exclusions.engagement.insert(key(&seller));
-        let indexes = Index::load(&db).await?;
-        let frontier = Frontier::new(&db, &indexes, &[key(&seed)], &exclusions).await?;
+        let (indexes, network) = Index::load(&db, &[key(&seed)], &exclusions).await?;
+        let frontier = Frontier::new(&db, &indexes, &network, &exclusions).await?;
         assert_eq!(
             frontier.keys,
             BTreeSet::from([key(&seed), key(&ann), key(&bob), key(&carl), key(&seller)])
@@ -216,7 +215,8 @@ mod tests {
 
         // A key taken out by hand is not followed, even when the network names it.
         exclusions.keys.insert(key(&bob));
-        let frontier = Frontier::new(&db, &indexes, &[key(&seed)], &exclusions).await?;
+        let (indexes, network) = Index::load(&db, &[key(&seed)], &exclusions).await?;
+        let frontier = Frontier::new(&db, &indexes, &network, &exclusions).await?;
         assert!(!frontier.keys.contains(&key(&bob)));
 
         drop(db);
