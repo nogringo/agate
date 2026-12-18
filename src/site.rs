@@ -47,6 +47,8 @@ struct Member {
     /// Every work someone engaged with, then the most recent of the others.
     shown: Vec<Work>,
     engagement: Vec<Act>,
+    /// Keys that engaged without counting, because they belong to the member's own group.
+    own_group: usize,
 }
 
 #[derive(Serialize)]
@@ -70,8 +72,7 @@ struct Act {
 
 pub async fn run(db: &NostrLmdb, min_engagers: usize, out: &Path) -> Result<()> {
     std::fs::create_dir_all(out)?;
-    for list in List::ALL {
-        let index = Index::build(db, list).await?;
+    for (list, index) in List::ALL.into_iter().zip(Index::all(db).await?) {
         let members = index.members(min_engagers);
 
         let people: BTreeSet<PublicKey> = members
@@ -165,6 +166,7 @@ fn member(
         works: author.works.len(),
         shown,
         engagement,
+        own_group: author.own_group().len(),
     })
 }
 
@@ -209,7 +211,7 @@ mod tests {
         let path =
             std::env::temp_dir().join(format!("agate-test-{}", Keys::generate().public_key()));
         let db = NostrLmdb::open(&path).await?;
-        let (creator, fan) = (Keys::generate(), Keys::generate());
+        let [creator, fan, puppet, other] = std::array::from_fn(|_| Keys::generate());
 
         let theme = EventBuilder::new(List::Themes.kind(), "")
             .tag(Tag::identifier("dusk"))
@@ -220,7 +222,24 @@ mod tests {
             .finalize(&fan)?;
         let profile = r#"{"name":"Fan","picture":"http://plain.example/fan.png"}"#;
         let profile = EventBuilder::new(Kind::Metadata, profile).finalize(&fan)?;
-        for event in [&theme, &reaction, &profile] {
+        // The fan engaged with someone else too, the puppet did not.
+        let spec = EventBuilder::new(List::Specs.kind(), "")
+            .tag(Tag::identifier("relay-hints"))
+            .finalize(&other)?;
+        let elsewhere = EventBuilder::new(Kind::Reaction, "+")
+            .tag(Tag::event(spec.id))
+            .finalize(&fan)?;
+        let from_own_group = EventBuilder::new(Kind::Reaction, "+")
+            .tag(Tag::event(theme.id))
+            .finalize(&puppet)?;
+        for event in [
+            &theme,
+            &reaction,
+            &profile,
+            &spec,
+            &elsewhere,
+            &from_own_group,
+        ] {
             db.save_event(event).await?;
         }
 
@@ -237,6 +256,8 @@ mod tests {
         assert_eq!(key(&act["by"])["name"], "Fan");
         assert!(key(&act["by"]).get("picture").is_none());
         assert_eq!(act["proof"], reaction.id.to_hex());
+        assert_eq!(member["engagement"].as_array().unwrap().len(), 1);
+        assert_eq!(member["own_group"], 1);
         assert_eq!(
             member["shown"][act["work"].as_u64().unwrap() as usize]["title"],
             "Dusk"

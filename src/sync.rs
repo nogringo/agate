@@ -70,7 +70,7 @@ pub async fn run(
         join_all(tasks).await;
 
         // Zap receipts and kind:1 replies carry no `k` tag, so they are asked for by work.
-        let indexes = indexes(db).await?;
+        let indexes = Index::all(db).await?;
         let works: Vec<&Coordinate> = indexes
             .iter()
             .flat_map(|index| index.authors.values())
@@ -89,11 +89,16 @@ pub async fn run(
         download_all(client, db, relays, "replies and zaps", filters).await;
     }
 
-    let indexes = indexes(db).await?;
+    let indexes = Index::all(db).await?;
     let people: Vec<PublicKey> = indexes
         .iter()
-        .flat_map(|index| index.members(1))
-        .flat_map(|(pubkey, author)| author.engagers().into_iter().chain([*pubkey]))
+        .flat_map(|index| &index.authors)
+        .flat_map(|(pubkey, author)| {
+            let mut engagers = author.engagers();
+            engagers.append(&mut author.own_group());
+            let author = (!engagers.is_empty()).then_some(*pubkey);
+            engagers.into_iter().chain(author)
+        })
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
@@ -109,14 +114,6 @@ pub async fn run(
 
     client.shutdown().await;
     Ok(())
-}
-
-async fn indexes(db: &NostrLmdb) -> Result<Vec<Index>> {
-    let mut indexes = Vec::new();
-    for list in List::ALL {
-        indexes.push(Index::build(db, list).await?);
-    }
-    Ok(indexes)
 }
 
 /// Runs every filter against every relay, a few requests at a time per relay.

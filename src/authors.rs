@@ -62,10 +62,11 @@ pub async fn run(db: &NostrLmdb, list: List, min_engagers: usize, json: bool) ->
     }
     let [comments, replies, reactions, zaps] = index.events;
     eprintln!(
-        "{} of {} {} kept ({} {}, {comments} comments, {replies} replies, {reactions} reactions, {zaps} zap receipts)",
+        "{} of {} {} kept, {} left out for lack of engagement from outside their own group ({} {}, {comments} comments, {replies} replies, {reactions} reactions, {zaps} zap receipts)",
         members.len(),
         index.authors.len(),
         list.people(),
+        index.left_out(min_engagers).len(),
         index.work_count(),
         list.plural(),
     );

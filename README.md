@@ -49,9 +49,11 @@ cargo run --release -- review --list specs > specs.md
 cargo run --release -- authors --list themes
 ```
 
-`sync` downloads articles (`kind:30023`), specs (`kind:30817`), themes (`kind:36767`) and what others did with them into a local store: NIP-22 comments, `kind:1` notes that reference them, reactions and zap receipts. A zap counts for the key that signed the zap request inside the receipt. `authors` keeps the authors that at least one other key engaged with, and `authors --json` adds the ids of the events that prove each membership. `review` prints the same list as Markdown to read by hand: each author's name and articles, then who engaged and what they wrote. Both commands take `--list specs` or `--list themes` to build the spec authors or theme creators list instead, by the same rule.
+`sync` downloads articles (`kind:30023`), specs (`kind:30817`), themes (`kind:36767`) and what others did with them into a local store: NIP-22 comments, `kind:1` notes that reference them, reactions and zap receipts. A zap counts for the key that signed the zap request inside the receipt. `authors` keeps the authors that at least one key from outside their own group engaged with, and `authors --json` adds the ids of the events that prove each membership. `review` prints the same list as Markdown to read by hand: each author's name and articles, then who engaged and what they wrote, and at the end the authors the group rule leaves out. Both commands take `--list specs` or `--list themes` to build the spec authors or theme creators list instead, by the same rule.
 
-Not done yet: reports, the halo, and the rule that engagement must come from outside the author's own group. For now any other key counts.
+An author's own group is every key that reaches the network only through that author. Agate ties each engager to the authors it engaged with, across all lists, and calls the largest set of keys tied together the network. An engager counts for an author when it still belongs to the network once the author is taken out. So a key that engaged with no one else does not count, and keys that only engage with each other stay out together.
+
+Not done yet: reports and the halo. The group rule also has a gap: a second key that engages with a known author as well counts as coming from outside.
 
 ## Website
 

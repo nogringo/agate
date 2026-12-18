@@ -5,6 +5,7 @@ use nostr_lmdb::NostrLmdb;
 use nostr_sdk::prelude::*;
 
 use crate::list::List;
+use crate::network::Network;
 
 pub const ACTIONS: [&str; 4] = ["comments", "replies", "reactions", "zaps"];
 pub const COMMENT: usize = 0;
@@ -35,12 +36,20 @@ pub struct Engagement {
 #[derive(Default)]
 pub struct Author {
     pub works: BTreeMap<Coordinate, Work>,
+    /// Only what counts: engagement from outside the author's own group.
     pub engagement: Vec<Engagement>,
+    /// Engagement from the author's own group.
+    pub set_aside: Vec<Engagement>,
 }
 
 impl Author {
     pub fn engagers(&self) -> BTreeSet<PublicKey> {
         self.engagement.iter().map(|e| e.engager).collect()
+    }
+
+    /// The keys that engaged without counting.
+    pub fn own_group(&self) -> BTreeSet<PublicKey> {
+        self.set_aside.iter().map(|e| e.engager).collect()
     }
 
     pub fn engagers_by(&self, action: usize) -> BTreeSet<PublicKey> {
@@ -62,7 +71,40 @@ pub struct Index {
 }
 
 impl Index {
+    /// One index per list, in the order of `List::ALL`. They are built together because
+    /// a key's own group shows in its ties across every list.
+    pub async fn all(db: &NostrLmdb) -> Result<Vec<Self>> {
+        let mut indexes = Vec::new();
+        for list in List::ALL {
+            indexes.push(Self::load(db, list).await?);
+        }
+
+        let network = Network::new(indexes.iter().flat_map(|index| {
+            index
+                .authors
+                .iter()
+                .flat_map(|(pubkey, author)| author.engagement.iter().map(|e| [*pubkey, e.engager]))
+        }));
+        for index in &mut indexes {
+            for (pubkey, author) in &mut index.authors {
+                (author.engagement, author.set_aside) = std::mem::take(&mut author.engagement)
+                    .into_iter()
+                    .partition(|e| network.outside(pubkey, &e.engager));
+            }
+        }
+        Ok(indexes)
+    }
+
     pub async fn build(db: &NostrLmdb, list: List) -> Result<Self> {
+        let indexes = Self::all(db).await?;
+        Ok(indexes
+            .into_iter()
+            .find(|index| index.kind == list.kind())
+            .expect("every list has an index"))
+    }
+
+    /// Every other key's engagement, before any of it is set aside.
+    async fn load(db: &NostrLmdb, list: List) -> Result<Self> {
         let kind = list.kind();
         let mut index = Self {
             kind,
@@ -135,7 +177,8 @@ impl Index {
         self.authors.values().map(|author| author.works.len()).sum()
     }
 
-    /// Authors that at least `min_engagers` other keys engaged with, most engaged first.
+    /// Authors that at least `min_engagers` keys from outside their own group engaged with,
+    /// most engaged first.
     pub fn members(&self, min_engagers: usize) -> Vec<(&PublicKey, &Author)> {
         let mut members: Vec<_> = self
             .authors
@@ -144,6 +187,20 @@ impl Index {
             .collect();
         members.sort_by_key(|(_, author)| std::cmp::Reverse(author.engagers().len()));
         members
+    }
+
+    /// Authors that enough keys engaged with, but too few from outside their own group.
+    pub fn left_out(&self, min_engagers: usize) -> Vec<(&PublicKey, &Author)> {
+        let mut left_out: Vec<_> = self
+            .authors
+            .iter()
+            .filter(|(_, author)| {
+                let counted = author.engagers().len();
+                counted < min_engagers && counted + author.own_group().len() >= min_engagers
+            })
+            .collect();
+        left_out.sort_by_key(|(_, author)| std::cmp::Reverse(author.own_group().len()));
+        left_out
     }
 
     /// Credits the signer of `signed` for every known work by someone else it points at.
@@ -223,12 +280,69 @@ mod tests {
             db.save_event(event).await?;
         }
 
-        let themes = Index::build(&db, List::Themes).await?;
+        let themes = Index::load(&db, List::Themes).await?;
         let members = themes.members(1);
         assert_eq!(members.len(), 1);
         assert_eq!(members[0].1.engagers(), BTreeSet::from([fan.public_key()]));
         assert_eq!(themes.events[REACTION], 2);
-        assert!(Index::build(&db, List::Specs).await?.authors.is_empty());
+        assert!(Index::load(&db, List::Specs).await?.authors.is_empty());
+
+        drop(db);
+        std::fs::remove_dir_all(path)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sets_aside_engagement_from_the_own_group_of_an_author() -> Result<()> {
+        let path =
+            std::env::temp_dir().join(format!("agate-test-{}", Keys::generate().public_key()));
+        let db = NostrLmdb::open(&path).await?;
+        let theme = |creator: &Keys| {
+            EventBuilder::new(List::Themes.kind(), "")
+                .tag(Tag::identifier("dusk"))
+                .finalize(creator)
+        };
+        let like = |fan: &Keys, theme: &Event| {
+            EventBuilder::new(Kind::Reaction, "+")
+                .tag(Tag::event(theme.id))
+                .finalize(fan)
+        };
+
+        let [ann, bob, reader, regular, puppet, carl, dora] =
+            std::array::from_fn(|_| Keys::generate());
+        let [by_ann, by_bob, by_carl, by_dora] =
+            [theme(&ann)?, theme(&bob)?, theme(&carl)?, theme(&dora)?];
+        let likes = [
+            like(&reader, &by_ann)?,
+            like(&reader, &by_bob)?,
+            like(&regular, &by_ann)?,
+            like(&regular, &by_bob)?,
+            like(&puppet, &by_ann)?,
+            like(&carl, &by_dora)?,
+            like(&dora, &by_carl)?,
+        ];
+        for event in [&by_ann, &by_bob, &by_carl, &by_dora]
+            .into_iter()
+            .chain(&likes)
+        {
+            db.save_event(event).await?;
+        }
+
+        let themes = Index::build(&db, List::Themes).await?;
+        let readers = BTreeSet::from([reader.public_key(), regular.public_key()]);
+        let kept: BTreeSet<PublicKey> = themes.members(1).iter().map(|(key, _)| **key).collect();
+        assert_eq!(kept, BTreeSet::from([ann.public_key(), bob.public_key()]));
+        assert_eq!(themes.authors[&ann.public_key()].engagers(), readers);
+        assert_eq!(
+            themes.authors[&ann.public_key()].own_group(),
+            BTreeSet::from([puppet.public_key()])
+        );
+        let left_out: BTreeSet<PublicKey> =
+            themes.left_out(1).iter().map(|(key, _)| **key).collect();
+        assert_eq!(
+            left_out,
+            BTreeSet::from([carl.public_key(), dora.public_key()])
+        );
 
         drop(db);
         std::fs::remove_dir_all(path)?;

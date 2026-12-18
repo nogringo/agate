@@ -1,6 +1,7 @@
 mod authors;
 mod index;
 mod list;
+mod network;
 mod review;
 mod site;
 mod sync;
@@ -52,7 +53,7 @@ enum Command {
         #[arg(long, value_enum, default_value_t = List::Articles)]
         list: List,
 
-        /// Distinct other keys that must have engaged with the author's work
+        /// Distinct keys from outside the author's own group that must have engaged with its work
         #[arg(long, default_value_t = 1)]
         min_engagers: usize,
 
@@ -66,7 +67,7 @@ enum Command {
         #[arg(long, value_enum, default_value_t = List::Articles)]
         list: List,
 
-        /// Distinct other keys that must have engaged with the author's work
+        /// Distinct keys from outside the author's own group that must have engaged with its work
         #[arg(long, default_value_t = 1)]
         min_engagers: usize,
 
@@ -80,7 +81,7 @@ enum Command {
         #[arg(long, default_value = "site/data")]
         out: PathBuf,
 
-        /// Distinct other keys that must have engaged with the author's work
+        /// Distinct keys from outside the author's own group that must have engaged with its work
         #[arg(long, default_value_t = 1)]
         min_engagers: usize,
     },

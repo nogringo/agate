@@ -22,16 +22,23 @@ pub async fn run(
     let mut members = index.members(min_engagers);
     let kept = members.len();
     members.truncate(limit.unwrap_or(usize::MAX));
+    let mut left_out = index.left_out(min_engagers);
+    let set_aside = left_out.len();
+    left_out.truncate(limit.unwrap_or(usize::MAX));
 
     let people: BTreeSet<PublicKey> = members
         .iter()
-        .flat_map(|(pubkey, author)| author.engagers().into_iter().chain([**pubkey]))
+        .chain(&left_out)
+        .flat_map(|(pubkey, author)| {
+            let engagers = author.engagers().into_iter().chain(author.own_group());
+            engagers.chain([**pubkey])
+        })
         .collect();
     let names = Names::load(db, people).await?;
 
     println!("# {}\n", capitalized(title));
     println!(
-        "{kept} of {} {title} have at least {min_engagers} other key engaging with their {plural}. Showing {}.",
+        "{kept} of {} {title} have at least {min_engagers} key from outside their own group engaging with their {plural}. Showing {}.",
         index.authors.len(),
         members.len(),
     );
@@ -50,6 +57,22 @@ pub async fn run(
         );
         works(author, list)?;
         engagement(author, &names)?;
+    }
+
+    if !left_out.is_empty() {
+        println!("\n## Left out\n");
+        println!(
+            "{set_aside} {title} have enough keys engaging with their {plural}, but too few from outside their own group. Showing {}.\n",
+            left_out.len(),
+        );
+        for (pubkey, author) in &left_out {
+            println!(
+                "- {}, {} counted. Own group: {}",
+                names.link(pubkey)?,
+                author.engagers().len(),
+                names.links(&author.own_group())?,
+            );
+        }
     }
     Ok(())
 }
@@ -112,13 +135,13 @@ fn engagement(author: &Author, names: &Names) -> Result<()> {
         println!("- Reactions: {}", reactors.join(", "));
     }
 
-    let zappers = author
-        .engagers_by(ZAP)
-        .iter()
-        .map(|pubkey| names.link(pubkey))
-        .collect::<Result<Vec<_>>>()?;
+    let zappers = author.engagers_by(ZAP);
     if !zappers.is_empty() {
-        println!("- Zaps: {}", zappers.join(", "));
+        println!("- Zaps: {}", names.links(&zappers)?);
+    }
+    let own_group = author.own_group();
+    if !own_group.is_empty() {
+        println!("- Own group, not counted: {}", names.links(&own_group)?);
     }
     Ok(())
 }
@@ -154,6 +177,14 @@ impl Names {
             None => format!("{}...", &npub[..12]),
         };
         Ok(format!("[{name}]({VIEWER}/{npub})"))
+    }
+
+    fn links(&self, pubkeys: &BTreeSet<PublicKey>) -> Result<String> {
+        let links = pubkeys
+            .iter()
+            .map(|pubkey| self.link(pubkey))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(links.join(", "))
     }
 }
 

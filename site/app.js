@@ -95,6 +95,7 @@ function member(list, keys, raw) {
     works,
     engagers,
     counts: ACTIONS.map((_, action) => engagers.filter((e) => e.actions.has(action)).length),
+    ownGroup: raw.own_group ?? 0,
     latest: raw.engagement.at(-1)?.at ?? 0,
   };
   made.person.on.set(list.id, made);
@@ -175,9 +176,9 @@ function listView(list) {
   if (!data) {
     return [intro, h("p", { class: "notice" }, "The data for this list is missing. Run ", h("code", {}, "agate site"), " to build it.")];
   }
-  const floor = data.min_engagers > 1 ? `at least ${fmt(data.min_engagers)} other keys` : "at least one other key";
+  const floor = data.min_engagers > 1 ? `at least ${fmt(data.min_engagers)} keys` : "at least one key";
   intro.append(
-    h("p", { class: "lede" }, `${fmt(members.length)} of ${fmt(data.candidates)} people who published ${list.a} have ${floor} engaging with their work.`),
+    h("p", { class: "lede" }, `${fmt(members.length)} of ${fmt(data.candidates)} people who published ${list.a} have ${floor} from outside their own group engaging with their work.`),
   );
   if (!members.length) return [intro, h("p", { class: "notice" }, "No one is on this list yet.")];
 
@@ -361,6 +362,7 @@ function membership(made) {
           { class: "sum" },
           `${count(engagers.length, "other key", "other keys")} engaged with ${fmt(engaged)} of ${count(made.workCount, list.work, list.works)}.`,
         ),
+        made.ownGroup > 0 && h("p", { class: "caption" }, `Not counted: ${count(made.ownGroup, "key", "keys")} from their own group.`),
         h(
           "ul",
           { class: "legend" },
