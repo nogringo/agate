@@ -43,8 +43,9 @@ A first draft of that list can be built today:
 ```sh
 cargo run --release -- sync --days 30
 cargo run --release -- authors
+cargo run --release -- review > review.md
 ```
 
-`sync` downloads articles (`kind:30023`) and what others did with them into a local store: NIP-22 comments, `kind:1` notes that reference them, reactions and zap receipts. A zap counts for the key that signed the zap request inside the receipt. `authors` keeps the authors that at least one other key engaged with, and `authors --json` adds the ids of the events that prove each membership.
+`sync` downloads articles (`kind:30023`) and what others did with them into a local store: NIP-22 comments, `kind:1` notes that reference them, reactions and zap receipts. A zap counts for the key that signed the zap request inside the receipt. `authors` keeps the authors that at least one other key engaged with, and `authors --json` adds the ids of the events that prove each membership. `review` prints the same list as Markdown to read by hand: each author's name and articles, then who engaged and what they wrote.
 
 Not done yet: reports, the halo, and the rule that engagement must come from outside the author's own group. For now any other key counts.

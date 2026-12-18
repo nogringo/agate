@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -7,9 +7,12 @@ use futures_util::stream::{self, StreamExt};
 use nostr_lmdb::NostrLmdb;
 use nostr_sdk::prelude::*;
 
+use crate::index::Index;
+
 const PAGE_SIZE: usize = 500;
 const PAGE_TIMEOUT: Duration = Duration::from_secs(30);
 const COORDINATES_PER_REQUEST: usize = 100;
+const AUTHORS_PER_REQUEST: usize = 200;
 const REQUESTS_PER_RELAY: usize = 8;
 
 fn engagement_filters() -> Vec<(&'static str, Filter)> {
@@ -31,7 +34,12 @@ fn engagement_filters() -> Vec<(&'static str, Filter)> {
     ]
 }
 
-pub async fn run(db: &NostrLmdb, relays: &[String], days: Option<u64>) -> Result<()> {
+pub async fn run(
+    db: &NostrLmdb,
+    relays: &[String],
+    days: Option<u64>,
+    profiles_only: bool,
+) -> Result<()> {
     // The client keeps its default in-memory store: with LMDB plugged in it would
     // hide replaced events, and the pagination cursor needs to see every event.
     let client = &Client::default();
@@ -40,65 +48,93 @@ pub async fn run(db: &NostrLmdb, relays: &[String], days: Option<u64>) -> Result
     }
     client.connect().and_wait(Duration::from_secs(10)).await;
 
-    let since = days.map(|d| Timestamp::now() - Duration::from_secs(d * 86_400));
+    if !profiles_only {
+        let since = days.map(|d| Timestamp::now() - Duration::from_secs(d * 86_400));
+        let bounded = |filter: Filter| match since {
+            Some(since) => filter.since(since),
+            None => filter,
+        };
 
-    let mut tasks = Vec::new();
-    for relay in relays {
-        for (name, mut filter) in engagement_filters() {
-            if let Some(since) = since {
-                filter = filter.since(since);
+        let mut tasks = Vec::new();
+        for relay in relays {
+            for (name, filter) in engagement_filters() {
+                let filter = bounded(filter);
+                tasks.push(async move {
+                    let count = download(client, db, relay, name, filter, true).await;
+                    eprintln!("{relay} {name}: done, {count} events");
+                });
             }
-            tasks.push(async move {
-                let count = download(client, db, relay, name, filter, true).await;
-                eprintln!("{relay} {name}: done, {count} events");
-            });
         }
-    }
-    join_all(tasks).await;
+        join_all(tasks).await;
 
-    // Zap receipts and kind:1 replies carry no `k` tag, so they are asked for by article.
-    let articles: Vec<Coordinate> = db
-        .query(Filter::new().kind(Kind::LongFormTextNote))
-        .await?
-        .iter()
-        .filter_map(|article| {
-            let identifier = article.tags.identifier()?;
-            Some(Coordinate::new(Kind::LongFormTextNote, article.pubkey).identifier(identifier))
+        // Zap receipts and kind:1 replies carry no `k` tag, so they are asked for by article.
+        let index = Index::build(db).await?;
+        let articles: Vec<&Coordinate> = index
+            .authors
+            .values()
+            .flat_map(|author| author.articles.keys())
+            .collect();
+        let filters = articles
+            .chunks(COORDINATES_PER_REQUEST)
+            .map(|batch| {
+                bounded(
+                    Filter::new()
+                        .kinds([Kind::TextNote, Kind::ZapReceipt])
+                        .coordinates(batch.iter().copied()),
+                )
+            })
+            .collect();
+        download_all(client, db, relays, "replies and zaps", filters).await;
+    }
+
+    let index = Index::build(db).await?;
+    let people: Vec<PublicKey> = index
+        .members(1)
+        .into_iter()
+        .flat_map(|(pubkey, author)| author.engagers().into_iter().chain([*pubkey]))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let filters = people
+        .chunks(AUTHORS_PER_REQUEST)
+        .map(|batch| {
+            Filter::new()
+                .kind(Kind::Metadata)
+                .authors(batch.iter().copied())
         })
         .collect();
-    let batches: Vec<&[Coordinate]> = articles.chunks(COORDINATES_PER_REQUEST).collect();
-    join_all(relays.iter().map(|relay| {
-        let (client, batches) = (&client, &batches);
-        async move {
-            let name = "replies and zaps";
-            let mut requests = stream::iter(batches.iter())
-                .map(|batch| {
-                    let mut filter = Filter::new()
-                        .kinds([Kind::TextNote, Kind::ZapReceipt])
-                        .coordinates(batch.iter());
-                    if let Some(since) = since {
-                        filter = filter.since(since);
-                    }
-                    download(client, db, relay, name, filter, false)
-                })
-                .buffer_unordered(REQUESTS_PER_RELAY);
-
-            let (mut done, mut count) = (0, 0);
-            while let Some(events) = requests.next().await {
-                done += 1;
-                count += events;
-                if done % 50 == 0 {
-                    let total = batches.len();
-                    eprintln!("{relay} {name}: {done}/{total} requests, {count} events");
-                }
-            }
-            eprintln!("{relay} {name}: done, {count} events");
-        }
-    }))
-    .await;
+    download_all(client, db, relays, "profiles", filters).await;
 
     client.shutdown().await;
     Ok(())
+}
+
+/// Runs every filter against every relay, a few requests at a time per relay.
+async fn download_all(
+    client: &Client,
+    db: &NostrLmdb,
+    relays: &[String],
+    name: &str,
+    filters: Vec<Filter>,
+) {
+    let filters = &filters;
+    join_all(relays.iter().map(|relay| async move {
+        let mut requests = stream::iter(filters)
+            .map(|filter| download(client, db, relay, name, filter.clone(), false))
+            .buffer_unordered(REQUESTS_PER_RELAY);
+
+        let (mut done, mut count) = (0, 0);
+        while let Some(events) = requests.next().await {
+            done += 1;
+            count += events;
+            if done % 50 == 0 {
+                let total = filters.len();
+                eprintln!("{relay} {name}: {done}/{total} requests, {count} events");
+            }
+        }
+        eprintln!("{relay} {name}: done, {count} events");
+    }))
+    .await;
 }
 
 async fn download(

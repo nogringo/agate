@@ -1,4 +1,6 @@
 mod authors;
+mod index;
+mod review;
 mod sync;
 
 use std::path::PathBuf;
@@ -35,6 +37,10 @@ enum Command {
         /// Only go back this many days
         #[arg(long)]
         days: Option<u64>,
+
+        /// Skip articles and engagement, only refresh the profiles the review shows
+        #[arg(long)]
+        profiles_only: bool,
     },
     /// Build the article authors list from the local store
     Authors {
@@ -46,6 +52,16 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Print the list as Markdown, with names, articles and who engaged, to read by hand
+    Review {
+        /// Distinct other keys that must have engaged with the author's articles
+        #[arg(long, default_value_t = 1)]
+        min_engagers: usize,
+
+        /// Only show this many authors
+        #[arg(long)]
+        limit: Option<usize>,
+    },
 }
 
 #[tokio::main]
@@ -55,7 +71,15 @@ async fn main() -> Result<()> {
     let db = NostrLmdb::open(&cli.db).await?;
 
     match cli.command {
-        Command::Sync { relays, days } => sync::run(&db, &relays, days).await,
+        Command::Sync {
+            relays,
+            days,
+            profiles_only,
+        } => sync::run(&db, &relays, days, profiles_only).await,
+        Command::Review {
+            min_engagers,
+            limit,
+        } => review::run(&db, min_engagers, limit).await,
         Command::Authors { min_engagers, json } => authors::run(&db, min_engagers, json).await,
     }
 }
