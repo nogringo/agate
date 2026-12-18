@@ -71,10 +71,13 @@ function breakdown(counts) {
     .join(", ");
 }
 
+// `on` holds the lists a key is on, `off` the ones it got engagement for without making it.
+const stranger = (pubkey) => ({ pubkey, npub: encode("npub", pubkey), on: new Map(), off: new Map(), gave: [] });
+
 function person(key) {
   let known = people.get(key.pubkey);
   if (!known) {
-    known = { pubkey: key.pubkey, npub: encode("npub", key.pubkey), on: new Map(), gave: [] };
+    known = stranger(key.pubkey);
     people.set(key.pubkey, known);
   }
   if (key.name) known.name = key.name;
@@ -84,7 +87,7 @@ function person(key) {
   return known;
 }
 
-function member(list, keys, raw) {
+function member(list, keys, raw, listed) {
   const works = raw.shown.map((work) => ({ ...work, acts: 0 }));
   const byKey = new Map();
   for (const entry of raw.engagement) {
@@ -101,16 +104,18 @@ function member(list, keys, raw) {
   }
   const made = {
     list,
+    listed,
     person: keys[raw.key],
     workCount: raw.works,
     works,
     engagers,
     counts: ACTIONS.map((_, action) => engagers.filter((e) => e.actions.has(action)).length),
+    independent: raw.independent ?? 0,
     uncounted: raw.uncounted ?? 0,
     outside: raw.outside ?? 0,
     latest: raw.engagement.at(-1)?.at ?? 0,
   };
-  made.person.on.set(list.id, made);
+  (listed ? made.person.on : made.person.off).set(list.id, made);
   for (const engager of engagers) engager.person.gave.push({ member: made, acts: engager.acts });
   return made;
 }
@@ -130,9 +135,11 @@ async function load() {
     const data = files[i];
     list.data = data;
     list.members = [];
+    list.unlisted = [];
     if (!data) return;
     const keys = data.keys.map(person);
-    list.members = data.members.map((raw) => member(list, keys, raw));
+    list.members = data.members.map((raw) => member(list, keys, raw, true));
+    list.unlisted = (data.unlisted ?? []).map((raw) => member(list, keys, raw, false));
     list.state = { min: data.min_engagers, sort: "keys", actions: new Set(), limit: PAGE };
     for (const key of data.exclusions?.keys ?? []) excluded.add(key);
     for (const key of data.exclusions?.engagement ?? []) unheardKeys.add(key);
@@ -192,7 +199,12 @@ function listView(list) {
   }
   const floor = data.min_engagers > 1 ? `at least ${fmt(data.min_engagers)} independent keys` : "at least one key";
   intro.append(
-    h("p", { class: "lede" }, `${fmt(members.length)} of ${fmt(data.candidates)} people who published ${list.a} have ${floor} ${list.counted ?? "of the network, from outside their own group, engaging with their work"}.`),
+    h(
+      "p",
+      { class: "lede" },
+      `${fmt(members.length)} of ${fmt(data.candidates)} people who published ${list.a} have ${floor} ${list.counted ?? "of the network, from outside their own group, engaging with their work"}.`,
+      list.unlisted.length > 0 && ` ${count(list.unlisted.length, "more has", "more have")} too few of them: look a key up to see what it lacks.`,
+    ),
   );
   if (!members.length) return [intro, h("p", { class: "notice" }, "No one is on this list yet.")];
 
@@ -351,11 +363,12 @@ function membership(made) {
   };
   const engaged = made.works.filter((work) => work.acts).length;
   const quiet = made.workCount - made.works.length;
+  const chained = !made.listed && engagers.length > made.independent;
 
   return h(
     "section",
     { class: "membership" },
-    h("h2", {}, list.one),
+    h("h2", {}, made.listed ? list.one : `Not on the ${list.title.toLowerCase()} list`),
     h(
       "div",
       { class: "evidence" },
@@ -376,7 +389,9 @@ function membership(made) {
           "p",
           { class: "sum" },
           `${count(engagers.length, "other key", "other keys")} ${list.engaged ?? "engaged with"} ${fmt(engaged)} of ${count(made.workCount, list.work, list.works)}.`,
+          !made.listed && ` That makes ${count(made.independent, "independent key", "independent keys")}, and this list asks for ${fmt(list.data.min_engagers)}.`,
         ),
+        chained && h("p", { class: "caption" }, "Two keys are independent when the seeds reach each of them by its own chain of engagement, and the two chains share no key."),
         made.uncounted > 0 && h("p", { class: "caption" }, `Not counted: ${count(made.uncounted, "key", "keys")} ${list.aside ?? "that are not part of the network, or only through them"}.`),
         made.outside > 0 && h("p", { class: "caption" }, `Not counted: ${count(made.outside, "confirmation", "confirmations")} from keys that are not part of the network.`),
         h(
@@ -440,12 +455,18 @@ function given(who) {
             { class: "row result", href: `#/key/${made.person.npub}` },
             avatar(made.person),
             identity(made.person),
-            h("span", { class: "note" }, `${made.list.one}, ${tally.join(", ")}`),
+            h("span", { class: "note" }, `${made.listed ? made.list.one : `Not on the ${made.list.title.toLowerCase()} list`}, ${tally.join(", ")}`),
           ),
         );
       }),
     ),
   );
+}
+
+function engagedWith(who) {
+  const listed = who.gave.filter(({ member: made }) => made.listed).length;
+  if (listed) return `engaged with ${count(listed, "person", "people")} who are`;
+  return `engaged with ${count(who.gave.length, "person", "people")} who are not on one either`;
 }
 
 function verdict(who) {
@@ -454,16 +475,18 @@ function verdict(who) {
   if (on.length === 1) return `On the ${on[0].list.title.toLowerCase()} list.${unheard}`;
   if (on.length) return `On ${on.length} lists: ${sentence(on.map((made) => made.list.title.toLowerCase()))}.${unheard}`;
   if (excluded.has(who.pubkey)) return "Taken out by hand. This key is on no list, and its engagement counts for no one.";
-  if (who.gave.length) {
-    return `Not on a list. This key is here because it engaged with ${count(who.gave.length, "person", "people")} who are. Unknown is not a no.`;
+  if (who.off.size) {
+    const had = [...who.off.values()].map(({ list }) => `${list.engaged ?? "engaged with"} its ${list.works}`);
+    return `Not on a list. Too few independent keys of the network ${sentence(had)} so far: the count is below. Unknown is not a no.`;
   }
-  return "Unknown. This key is on no list. Unknown is not a no: it only means that no one else was seen engaging with an article, a spec, a theme, a repository, a wiki article or an app from this key, or confirming one of its reports.";
+  if (who.gave.length) return `Not on a list. This key is here because it ${engagedWith(who)}. Unknown is not a no.`;
+  return "Unknown. This key is on no list. Unknown is not a no: it only means that no key of the network was seen engaging with an article, a spec, a theme, a repository, a wiki article or an app from this key, or confirming one of its reports.";
 }
 
 function keyView(npub) {
   const decoded = decode(npub);
   if (decoded?.hrp !== "npub" || decoded.hex.length !== 64) return lost();
-  const who = people.get(decoded.hex) ?? { pubkey: decoded.hex, npub: encode("npub", decoded.hex), on: new Map(), gave: [] };
+  const who = people.get(decoded.hex) ?? stranger(decoded.hex);
   document.title = `${label(who)}, Agate`;
 
   const copy = h("button", { class: "copy", type: "button" }, "Copy");
@@ -488,7 +511,7 @@ function keyView(npub) {
         h("p", { class: `verdict ${who.on.size ? "listed" : ""}` }, verdict(who)),
       ),
     ),
-    [...who.on.values()].map(membership),
+    [...who.on.values(), ...who.off.values()].map(membership),
     given(who),
   ];
 }
@@ -526,7 +549,8 @@ function searchView(query) {
       { class: "rows plain" },
       hits.slice(0, RESULTS_SHOWN).map((who) => {
         const on = [...who.on.values()].map((made) => `${made.list.one}, ${count(made.engagers.length, "key", "keys")} engaged`);
-        const note = on.length ? on.join("; ") : `Not on a list, engaged with ${count(who.gave.length, "person", "people")} who are`;
+        const off = [...who.off.values()].map((made) => `Not on the ${made.list.title.toLowerCase()} list, ${fmt(made.independent)} of ${fmt(made.list.data.min_engagers)} independent keys`);
+        const note = on.length || off.length ? [...on, ...off].join("; ") : `Not on a list, ${engagedWith(who)}`;
         return h("li", {}, h("a", { class: "row result", href: `#/key/${who.npub}` }, avatar(who), identity(who), h("span", { class: "note" }, note)));
       }),
     ),

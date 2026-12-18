@@ -30,6 +30,8 @@ struct Data<'a> {
     /// Members and engagers. The rest of the file names a key by its position here.
     keys: Vec<Person>,
     members: Vec<Member>,
+    /// Authors that keys of the network engaged with, but too few independent ones.
+    unlisted: Vec<Member>,
 }
 
 #[derive(Serialize)]
@@ -52,6 +54,8 @@ struct Member {
     /// Every work someone engaged with, then the most recent of the others.
     shown: Vec<Work>,
     engagement: Vec<Act>,
+    /// How many of the keys that engaged are independent, up to what the list asks for.
+    independent: usize,
     /// Keys that engaged without counting: not part of the network, or the member's own group.
     uncounted: usize,
     /// Confirmations by keys outside the network, one per report and key.
@@ -86,9 +90,11 @@ pub async fn run(db: &NostrLmdb, rules: &Rules, out: &Path) -> Result<()> {
     std::fs::create_dir_all(out)?;
     for (list, index) in List::ALL.into_iter().zip(Index::all(db, rules).await?) {
         let members = index.members();
+        let unlisted = index.unlisted();
 
         let people: BTreeSet<PublicKey> = members
             .iter()
+            .chain(&unlisted)
             .flat_map(|(pubkey, author)| author.engagers().into_iter().chain([**pubkey]))
             .collect();
         let positions: HashMap<PublicKey, usize> = people
@@ -96,6 +102,12 @@ pub async fn run(db: &NostrLmdb, rules: &Rules, out: &Path) -> Result<()> {
             .enumerate()
             .map(|(i, key)| (*key, i))
             .collect();
+        let authors = |authors: &[(&PublicKey, &Author)]| {
+            authors
+                .iter()
+                .map(|(pubkey, author)| member(list, positions[*pubkey], author, &positions))
+                .collect::<Result<Vec<_>>>()
+        };
 
         let data = Data {
             list: list.id(),
@@ -111,20 +123,19 @@ pub async fn run(db: &NostrLmdb, rules: &Rules, out: &Path) -> Result<()> {
                 .iter()
                 .map(|action| (ACTIONS[*action], index.events[*action]))
                 .collect(),
-            members: members
-                .iter()
-                .map(|(pubkey, author)| member(list, positions[*pubkey], author, &positions))
-                .collect::<Result<_>>()?,
+            members: authors(&members)?,
+            unlisted: authors(&unlisted)?,
             keys: profiles(db, people).await?,
         };
 
         let path = out.join(format!("{}.json", list.id()));
         files::replace(&path, &serde_json::to_vec(&data)?)?;
         eprintln!(
-            "{}: {} {}",
+            "{}: {} {}, {} more with too few independent keys",
             path.display(),
             data.members.len(),
-            list.people()
+            list.people(),
+            data.unlisted.len(),
         );
     }
     Ok(())
@@ -184,6 +195,7 @@ fn member(
         works: author.works.len(),
         shown,
         engagement,
+        independent: author.independent,
         uncounted: author.uncounted().len(),
         outside: author.outside,
     })
@@ -279,6 +291,69 @@ mod tests {
         assert_eq!(
             member["shown"][act["work"].as_u64().unwrap() as usize]["title"],
             "Dusk"
+        );
+
+        drop(db);
+        std::fs::remove_dir_all(path)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn shows_what_an_author_who_is_not_listed_lacks() -> Result<()> {
+        let path =
+            std::env::temp_dir().join(format!("agate-test-{}", Keys::generate().public_key()));
+        let db = NostrLmdb::open(&path).await?;
+        let [seed, other_seed, creator, puppet, stranger] =
+            std::array::from_fn(|_| Keys::generate());
+
+        let theme = |creator: &Keys| {
+            EventBuilder::new(List::Themes.kind(), "")
+                .tag(Tag::identifier("dusk"))
+                .finalize(creator)
+        };
+        let like = |fan: &Keys, theme: &Event| {
+            EventBuilder::new(Kind::Reaction, "+")
+                .tag(Tag::event(theme.id))
+                .finalize(fan)
+        };
+        let (by_creator, by_stranger) = (theme(&creator)?, theme(&stranger)?);
+        let from_the_network = like(&seed, &by_creator)?;
+        let events = [
+            &by_creator,
+            &by_stranger,
+            &from_the_network,
+            &like(&puppet, &by_creator)?,
+            // No key of the network vouches for the stranger, and anyone can sign these.
+            &like(&puppet, &by_stranger)?,
+        ];
+        for event in events {
+            db.save_event(event).await?;
+        }
+
+        let out = path.join("site");
+        let rules = Rules {
+            seeds: vec![seed.public_key(), other_seed.public_key()],
+            exclusions: Exclusions::default(),
+            min_engagers: 2,
+        };
+        run(&db, &rules, &out).await?;
+        let themes: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(out.join("themes.json"))?)?;
+        let key =
+            |position: &serde_json::Value| &themes["keys"][position.as_u64().unwrap() as usize];
+        let unlisted = themes["unlisted"].as_array().unwrap();
+
+        assert!(themes["members"].as_array().unwrap().is_empty());
+        assert_eq!(unlisted.len(), 1);
+        assert_eq!(
+            key(&unlisted[0]["key"])["pubkey"],
+            creator.public_key().to_hex()
+        );
+        assert_eq!(unlisted[0]["independent"], 1);
+        assert_eq!(unlisted[0]["uncounted"], 1);
+        assert_eq!(
+            unlisted[0]["engagement"][0]["proof"],
+            from_the_network.id.to_hex()
         );
 
         drop(db);

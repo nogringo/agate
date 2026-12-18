@@ -346,6 +346,22 @@ impl Index {
         left_out
     }
 
+    /// Authors that keys which count engaged with, but too few independent ones, the
+    /// closest to the list first.
+    pub fn unlisted(&self) -> Vec<(&PublicKey, &Author)> {
+        let mut unlisted: Vec<_> = self
+            .authors
+            .iter()
+            .filter(|(_, author)| {
+                author.independent < self.min_engagers && !author.engagement.is_empty()
+            })
+            .collect();
+        unlisted.sort_by_key(|(_, author)| {
+            std::cmp::Reverse((author.independent, author.engagers().len()))
+        });
+        unlisted
+    }
+
     /// Credits the signer of `signed` for every known work by someone else it points at.
     fn record(&mut self, action: usize, signed: &Event, tags: [&str; 2], proof: EventId) {
         let targets = self.targets(signed, tags);
@@ -792,6 +808,11 @@ mod tests {
         assert_eq!(left_out.engagers().len(), 3);
         assert_eq!(left_out.independent, 1);
         assert_eq!(keys(themes.left_out()), BTreeSet::from([carl.public_key()]));
+        // A single key that counts is not enough to be left out, and still falls short.
+        assert_eq!(
+            keys(themes.unlisted()),
+            BTreeSet::from([carl.public_key(), fan.public_key()])
+        );
 
         drop(db);
         std::fs::remove_dir_all(path)?;

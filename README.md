@@ -104,7 +104,7 @@ The crawl has gaps of its own. An author is found when a key of the network comm
 
 ## Website
 
-`site/` is a static page to explore the lists: who is on each one, who engaged with their work, and a link to every event that proves it. Paste a key in its search box to see which lists it is on. The foot of the page names the seeds and the exclusions. The `site` command writes the data the page reads into `site/data`:
+`site/` is a static page to explore the lists: who is on each one, who engaged with their work, and a link to every event that proves it. Paste a key in its search box to see which lists it is on. A key that is on none, but that a key of the network engaged with, shows the same proofs and what it lacks: how many independent keys it has, and how many the list asks for. A key that only keys from outside the network engaged with stays unknown, since anyone can sign such engagement in any amount. The foot of the page names the seeds and the exclusions. The `site` command writes the data the page reads into `site/data`:
 
 ```sh
 cargo run --release -- site
