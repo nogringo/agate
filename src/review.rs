@@ -13,7 +13,7 @@ use crate::list::List;
 const VIEWER: &str = "https://njump.me";
 const EXCERPT_CHARS: usize = 280;
 const WORKS_SHOWN: usize = 10;
-const UNCOUNTED: &str = "Own group, or set aside by hand";
+const UNCOUNTED: &str = "Outside the network, own group, or set aside by hand";
 
 pub async fn run(db: &NostrLmdb, list: List, rules: &Rules, limit: Option<usize>) -> Result<()> {
     let index = Index::build(db, list, rules).await?;

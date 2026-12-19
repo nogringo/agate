@@ -14,6 +14,8 @@ pub struct Network {
     graph: Graph,
     /// Keys whose engagement counts for no one, wherever they stand.
     unheard: BTreeSet<PublicKey>,
+    /// How many independent keys it took to get in.
+    least: usize,
 }
 
 /// What the keys that engaged with an author are worth.
@@ -74,6 +76,7 @@ impl Network {
             positions,
             graph,
             unheard,
+            least,
         }
     }
 
@@ -95,7 +98,8 @@ impl Network {
         self.contains(key) && !self.unheard.contains(key)
     }
 
-    /// Sorts the keys that engaged with `author`, and counts up to `most` independent ones.
+    /// Sorts the keys that engaged with `author`, or that vouch for it in another way, and
+    /// counts up to `most` independent ones.
     pub fn support(
         &self,
         author: &PublicKey,
@@ -109,6 +113,14 @@ impl Network {
             .collect();
         if heard.is_empty() {
             return Support::default();
+        }
+        if most <= self.least && !self.contains(author) {
+            // No chain goes through a key outside the network. Taking out fewer than `least`
+            // keys cuts no other key from the seeds, so any `least` of them are independent.
+            return Support {
+                independent: heard.len().min(most),
+                counted: heard.into_iter().map(|(key, _)| key).collect(),
+            };
         }
 
         let without = self.positions.get(author).copied().unwrap_or(NONE);
@@ -433,6 +445,40 @@ mod tests {
                     "{author} with seeds {seeds:?} in {ties:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn any_keys_that_got_in_are_independent_for_a_key_outside() {
+        let mut seed: u64 = 11;
+        let mut random = |below: usize| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % below
+        };
+
+        for _ in 0..3000 {
+            let (count, least) = (4 + random(10), 1 + random(3));
+            let seeds: BTreeSet<usize> = (0..1 + random(4)).map(|_| random(count)).collect();
+            let seeds: Vec<usize> = seeds.into_iter().collect();
+            let ties: Vec<[usize; 2]> = (0..random(6 * count))
+                .map(|_| [random(count), random(count)])
+                .filter(|[a, b]| a != b)
+                .collect();
+            let mut graph = graph(count, &seeds, &ties);
+            graph.inside = (0..count).map(|key| seeds.contains(&key)).collect();
+            graph.let_in(least);
+
+            let ends: Vec<bool> = (0..count)
+                .map(|key| graph.inside[key] && random(2) == 0)
+                .collect();
+            let vouching = ends.iter().filter(|end| **end).count();
+            assert_eq!(
+                graph.independent(NONE, &ends, least),
+                vouching.min(least),
+                "{ends:?} with seeds {seeds:?} in {ties:?}"
+            );
         }
     }
 

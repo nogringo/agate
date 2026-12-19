@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io::ErrorKind;
 use std::path::Path;
 
 use anyhow::Result;
@@ -6,18 +7,27 @@ use nostr_lmdb::NostrLmdb;
 use nostr_sdk::prelude::*;
 use serde::Serialize;
 
+use crate::circles::{Answer, Circles, Halo};
 use crate::exclusions::Exclusions;
 use crate::files;
-use crate::follows::Follows;
-use crate::index::{ACTIONS, Author, Index, Rules};
+use crate::follows::{self, Followers, Follows};
+use crate::index::{ACTIONS, Author, Engagement, Index, Rules};
 use crate::journal::{Entry, Journal, Step};
 use crate::list::List;
+use crate::network::Network;
 use crate::queue::Queue;
 use crate::review::excerpt;
 
+/// The largest halos hold tens of thousands of keys, and few readers go past the first ones.
+const HALO_PAGE: usize = 1_000;
 const QUIET_WORKS_SHOWN: usize = 10;
+const PROFILES_AT_ONCE: usize = 1_000;
 const MAX_URL_CHARS: usize = 500;
 const VISITS_SHOWN: usize = 100;
+/// Enough of a key, in hex, to tell it from any other.
+const KEY_START: usize = 16;
+/// Per person and per list: some keys sent hundreds of patches.
+const DEEDS_SHOWN: usize = 5;
 
 #[derive(Serialize)]
 struct Data<'a> {
@@ -37,7 +47,7 @@ struct Data<'a> {
     unlisted: Vec<Member>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 struct Person {
     pubkey: PublicKey,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -59,7 +69,8 @@ struct Member {
     engagement: Vec<Act>,
     /// How many of the keys that engaged are independent, up to what the list asks for.
     independent: usize,
-    /// Keys that engaged without counting: not part of the network, or the member's own group.
+    /// Keys that engaged without counting: not part of the network, the member's own group, or
+    /// set aside by hand.
     uncounted: usize,
 }
 
@@ -79,6 +90,129 @@ struct Work {
 struct Act {
     action: usize,
     by: usize,
+    work: usize,
+    proof: EventId,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    text: String,
+    at: u64,
+}
+
+/// How many people are around each list. They come in many files, since all of them weigh
+/// tens of megabytes, and the page reads each one when it needs it. A file never names
+/// what is in another by its position: the reader may get one from before the last sync.
+#[derive(Serialize)]
+struct Around {
+    generated_at: u64,
+    halo_page: usize,
+    lists: BTreeMap<&'static str, Sizes>,
+}
+
+#[derive(Serialize)]
+struct Sizes {
+    engagers: usize,
+    halo: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    engagers_halo: Option<usize>,
+}
+
+/// Someone who engages with the works of a list.
+#[derive(Serialize)]
+struct Engager {
+    #[serde(flatten)]
+    person: Person,
+    #[serde(flatten)]
+    engaged: Engaged,
+    /// The last time they did.
+    at: Timestamp,
+}
+
+/// Someone in a halo.
+#[derive(Serialize)]
+struct Followed {
+    #[serde(flatten)]
+    person: Person,
+    followers: usize,
+    /// Whether they engage with the works of the list too.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    engages: bool,
+}
+
+/// A key that follows others, with the follow list that proves it.
+#[derive(Serialize)]
+struct Follower {
+    #[serde(flatten)]
+    person: Person,
+    proof: EventId,
+    at: Timestamp,
+}
+
+/// What the page of a key shows of the people around the lists whose keys start alike.
+#[derive(Default, Serialize)]
+struct Shard {
+    works: Vec<AroundWork>,
+    people: Vec<Neighbour>,
+}
+
+#[derive(Serialize)]
+struct AroundWork {
+    by: PublicKey,
+    #[serde(flatten)]
+    work: Work,
+}
+
+#[derive(Serialize)]
+struct Neighbour {
+    #[serde(flatten)]
+    person: Person,
+    /// What they did with the works of each list.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    engaged: BTreeMap<&'static str, Deeds>,
+    /// The halos they are in, and how many people follow them there.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    halos: BTreeMap<String, usize>,
+    /// The last answer of each key of the network that answered them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    answers: Vec<Reply>,
+    /// The keys of the network that follow them, then the people who engage that do. These
+    /// are the first characters of the keys: the whole ones would double the file.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    network: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    engagers: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct Reply {
+    action: usize,
+    by: PublicKey,
+    /// What it answers.
+    to: EventId,
+    proof: EventId,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    text: String,
+    at: u64,
+}
+
+/// How much someone engaged with the works of the people on a list.
+#[derive(Serialize)]
+struct Engaged {
+    /// How many times, by action.
+    counts: BTreeMap<usize, usize>,
+    /// How many people they engaged with.
+    people: usize,
+}
+
+#[derive(Serialize)]
+struct Deeds {
+    #[serde(flatten)]
+    engaged: Engaged,
+    /// The latest first.
+    deeds: Vec<Deed>,
+}
+
+#[derive(Serialize)]
+struct Deed {
+    action: usize,
     work: usize,
     proof: EventId,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -134,8 +268,18 @@ pub async fn run(
     out: &Path,
 ) -> Result<()> {
     let (indexes, network) = Index::all(db, rules).await?;
-    let queue = Queue::new(db, follows, &network, &rules.exclusions).await?;
-    write(db, rules, &indexes, &queue, journal, out).await?;
+    let followers = follows.followers();
+    let circles = Circles::new(db, &indexes, &network, &followers, rules).await?;
+    let queue = Queue::new(db, &followers, &network, &circles, &rules.exclusions).await?;
+    let lists = Lists {
+        indexes: &indexes,
+        network: &network,
+        circles: &circles,
+        followers: &followers,
+        queue: &queue,
+    };
+    write(db, rules, &lists, journal, out).await?;
+    write_around(db, &lists, out).await?;
     for index in &indexes {
         eprintln!(
             "{}: {} {}, {} more with too few independent keys",
@@ -145,21 +289,45 @@ pub async fn run(
             index.unlisted().len(),
         );
     }
+    for circle in &circles.lists {
+        let plural = circle.list.plural();
+        eprintln!(
+            "{} in the halo of the {}",
+            circle.halo.keys.len(),
+            circle.list.people()
+        );
+        if let Some(halo) = &circle.engagers_halo {
+            eprintln!(
+                "{} engage with {plural}, {} in their halo",
+                circle.engagers.len(),
+                halo.keys.len(),
+            );
+        }
+    }
     Ok(())
 }
 
+/// All that the website shows.
+pub struct Lists<'a> {
+    pub indexes: &'a [Index],
+    pub network: &'a Network,
+    pub circles: &'a Circles<'a>,
+    pub followers: &'a Followers,
+    pub queue: &'a Queue,
+}
+
+/// Writes the lists and the journal.
 pub async fn write(
     db: &NostrLmdb,
     rules: &Rules,
-    indexes: &[Index],
-    queue: &Queue,
+    lists: &Lists<'_>,
     journal: &Journal,
     out: &Path,
 ) -> Result<()> {
     std::fs::create_dir_all(out)?;
-    let log = log(db, rules, queue, journal).await?;
+    let log = log(db, rules, lists.queue, journal).await?;
     files::replace(&out.join("journal.json"), &serde_json::to_vec(&log)?)?;
-    for index in indexes {
+    for index in lists.indexes {
         let list = index.list;
         let members = index.members();
         let unlisted = index.unlisted();
@@ -205,6 +373,250 @@ pub async fn write(
     Ok(())
 }
 
+/// Writes the people around the lists: who engages, and the halos. It takes seconds, so a
+/// sync does it once.
+pub async fn write_around(db: &NostrLmdb, lists: &Lists<'_>, out: &Path) -> Result<()> {
+    let Lists {
+        circles,
+        followers,
+        network,
+        queue,
+        ..
+    } = lists;
+    let counted: Vec<&follows::Follower> = followers
+        .iter()
+        .filter(|by| network.hears(&by.key) || queue.engagers.contains(&by.key))
+        .collect();
+    let mut people = circles.people();
+    people.extend(counted.iter().map(|by| by.key));
+    let people = profiles(db, people).await?;
+    let people: BTreeMap<PublicKey, Person> = people.into_iter().map(|p| (p.pubkey, p)).collect();
+    // Only the page of a key shows what they say about themselves.
+    let short = |key: &PublicKey| Person {
+        about: None,
+        ..people[key].clone()
+    };
+
+    let keys = out.join("keys");
+    std::fs::create_dir_all(&keys)?;
+    let mut around = circles.people().into_iter().peekable();
+    let mut names = Vec::new();
+    for first in 0..=u8::MAX {
+        let mut works = Works::default();
+        let mut shard = Shard::default();
+        while let Some(key) = around.next_if(|key| key.as_bytes()[0] == first) {
+            let person = people[&key].clone();
+            let neighbour = neighbour(lists, person, &mut works)?;
+            names.push((
+                key,
+                neighbour.person.name.clone(),
+                neighbour.person.nip05.clone(),
+                neighbour.engaged.keys().copied().collect::<Vec<_>>(),
+                neighbour.halos.keys().cloned().collect::<Vec<_>>(),
+                neighbour.network.len() + neighbour.engagers.len(),
+            ));
+            shard.people.push(neighbour);
+        }
+        shard.works = works.list;
+        put(&keys.join(format!("{first:02x}.json")), &shard)?;
+    }
+    put(&out.join("names.json"), &names)?;
+
+    let follower = |by: &&follows::Follower| Follower {
+        person: short(&by.key),
+        proof: by.proof,
+        at: by.created_at,
+    };
+    let counted: Vec<Follower> = counted.iter().map(follower).collect();
+    put(&out.join("followers.json"), &counted)?;
+
+    std::fs::create_dir_all(out.join("engagers"))?;
+    let mut sizes = BTreeMap::new();
+    for circle in &circles.lists {
+        let id = circle.list.id();
+        let engagers = circle.engagers.iter().map(|(key, acts)| Engager {
+            person: short(key),
+            engaged: engaged(acts),
+            at: acts
+                .iter()
+                .map(|act| act.created_at)
+                .max()
+                .unwrap_or_default(),
+        });
+        if circle.engagers_halo.is_some() {
+            let engagers: Vec<Engager> = engagers.collect();
+            put(&out.join(format!("engagers/{id}.json")), &engagers)?;
+        }
+        for halo in circle.halos() {
+            let followed = halo.most_followed().into_iter().map(|(key, by)| Followed {
+                person: short(key),
+                followers: by,
+                engages: circle.engagers.contains_key(key),
+            });
+            write_halo(&out.join("halo"), halo, &followed.collect::<Vec<_>>())?;
+        }
+        let size = Sizes {
+            engagers: circle.engagers.len(),
+            halo: circle.halo.keys.len(),
+            engagers_halo: circle.engagers_halo.as_ref().map(|halo| halo.keys.len()),
+        };
+        sizes.insert(id, size);
+    }
+    let around = Around {
+        generated_at: Timestamp::now().as_secs(),
+        halo_page: HALO_PAGE,
+        lists: sizes,
+    };
+    files::replace(&out.join("around.json"), &serde_json::to_vec(&around)?)
+}
+
+/// Writes the keys of a halo in one file to download, and who they are in pages.
+fn write_halo(folder: &Path, halo: &Halo, followed: &[Followed]) -> Result<()> {
+    let pages = folder.join(&halo.id);
+    std::fs::create_dir_all(&pages)?;
+    put(&folder.join(format!("{}.json", halo.id)), &halo.keys)?;
+    let count = followed.len().div_ceil(HALO_PAGE);
+    for (page, followed) in followed.chunks(HALO_PAGE).enumerate() {
+        put(&pages.join(format!("{page}.json")), &followed)?;
+    }
+    // A halo that shrank leaves pages behind.
+    for page in count.. {
+        match std::fs::remove_file(pages.join(format!("{page}.json"))) {
+            Err(e) if e.kind() == ErrorKind::NotFound => break,
+            removed => removed?,
+        }
+    }
+    Ok(())
+}
+
+/// Writes a file unless it says the same already: browsers keep what did not change.
+fn put(path: &Path, data: &impl Serialize) -> Result<()> {
+    let data = serde_json::to_vec(data)?;
+    if std::fs::read(path).is_ok_and(|known| known == data) {
+        return Ok(());
+    }
+    files::replace(path, &data)
+}
+
+fn neighbour<'a>(lists: &Lists<'a>, person: Person, works: &mut Works<'a>) -> Result<Neighbour> {
+    let key = &person.pubkey;
+    let (mut engaged_with, mut halos) = (BTreeMap::new(), BTreeMap::new());
+    for circle in &lists.circles.lists {
+        if let Some(acts) = circle.engagers.get(key) {
+            let deeds = Deeds {
+                engaged: engaged(acts),
+                deeds: works.deeds(circle.list, acts, lists.indexes)?,
+            };
+            engaged_with.insert(circle.list.id(), deeds);
+        }
+        for halo in circle.halos() {
+            if let Some(by) = halo.keys.get(key) {
+                halos.insert(halo.id.clone(), *by);
+            }
+        }
+    }
+
+    let mut last: BTreeMap<PublicKey, &Answer> = BTreeMap::new();
+    for answer in lists.circles.answers.get(key).into_iter().flatten() {
+        let known = last.entry(answer.by).or_insert(answer);
+        if known.created_at < answer.created_at {
+            *known = answer;
+        }
+    }
+    let answers = last.into_values().map(|answer| Reply {
+        action: answer.action,
+        by: answer.by,
+        to: answer.to,
+        proof: answer.proof,
+        text: excerpt(&answer.text),
+        at: answer.created_at.as_secs(),
+    });
+
+    // A key of the network that engages needs no one to vouch for it.
+    let shown = !halos.is_empty() || !lists.network.contains(key);
+    let start = |by: &follows::Follower| by.key.to_hex()[..KEY_START].to_owned();
+    let by = || lists.followers.of(key).filter(|_| shown);
+    Ok(Neighbour {
+        network: by()
+            .filter(|by| lists.network.hears(&by.key))
+            .map(start)
+            .collect(),
+        engagers: by()
+            .filter(|by| lists.queue.engagers.contains(&by.key))
+            .map(start)
+            .collect(),
+        answers: answers.collect(),
+        engaged: engaged_with,
+        halos,
+        person,
+    })
+}
+
+fn engaged(acts: &[&Engagement]) -> Engaged {
+    let mut counts = BTreeMap::new();
+    for act in acts {
+        *counts.entry(act.action).or_default() += 1;
+    }
+    let people: BTreeSet<PublicKey> = acts.iter().map(|act| act.work.public_key).collect();
+    Engaged {
+        counts,
+        people: people.len(),
+    }
+}
+
+/// The works that the people around the lists engaged with, each written once per file.
+#[derive(Default)]
+struct Works<'a> {
+    rows: HashMap<&'a Coordinate, usize>,
+    list: Vec<AroundWork>,
+}
+
+impl<'a> Works<'a> {
+    /// The latest things that someone did with the works of a list.
+    fn deeds(
+        &mut self,
+        list: List,
+        acts: &[&'a Engagement],
+        indexes: &[Index],
+    ) -> Result<Vec<Deed>> {
+        let mut latest = acts.to_vec();
+        latest.sort_by_key(|act| std::cmp::Reverse(act.created_at));
+        latest.truncate(DEEDS_SHOWN);
+
+        let index = indexes.iter().find(|index| index.list == list);
+        let mut deeds = Vec::new();
+        for act in latest {
+            let row = match self.rows.get(&act.work) {
+                Some(row) => *row,
+                None => {
+                    let by = act.work.public_key;
+                    let author = index.and_then(|index| index.authors.get(&by));
+                    let work = author.and_then(|author| author.works.get(&act.work));
+                    let title = work.and_then(|work| work.title.as_deref()).map(excerpt);
+                    self.list.push(AroundWork {
+                        by,
+                        work: Work {
+                            title: title.filter(|title| !title.is_empty()),
+                            url: list.url(&act.work)?,
+                            at: work.map_or(0, |work| work.created_at.as_secs()),
+                        },
+                    });
+                    self.rows.insert(&act.work, self.list.len() - 1);
+                    self.list.len() - 1
+                }
+            };
+            deeds.push(Deed {
+                action: act.action,
+                work: row,
+                proof: act.proof,
+                text: excerpt(&act.text),
+                at: act.created_at.as_secs(),
+            });
+        }
+        Ok(deeds)
+    }
+}
+
 async fn log(db: &NostrLmdb, rules: &Rules, queue: &Queue, journal: &Journal) -> Result<Log> {
     let keys = profiles(db, queue.members.clone()).await?;
     let positions: HashMap<PublicKey, usize> = keys
@@ -240,7 +652,7 @@ async fn log(db: &NostrLmdb, rules: &Rules, queue: &Queue, journal: &Journal) ->
         let read = Read {
             activity: last(key, Step::Activity),
             follows: last(key, Step::Follows),
-            relays: last(key, Step::Relays),
+            relays: last(key, Step::Introduction),
         };
         Some((*positions.get(key)?, read))
     });
@@ -318,25 +730,21 @@ fn member(
 }
 
 async fn profiles(db: &NostrLmdb, people: BTreeSet<PublicKey>) -> Result<Vec<Person>> {
-    let stored = db
-        .query(
-            Filter::new()
-                .kind(Kind::Metadata)
-                .authors(people.iter().copied()),
-        )
-        .await?;
-    let mut metadata: HashMap<PublicKey, Metadata> = stored
-        .iter()
-        .filter_map(|profile| Some((profile.pubkey, Metadata::from_json(&profile.content).ok()?)))
-        .collect();
-
-    Ok(people
-        .into_iter()
-        .map(|pubkey| {
-            let profile = metadata.remove(&pubkey).unwrap_or_default();
-            let line = |text: Option<String>| text.map(|t| excerpt(&t)).filter(|t| !t.is_empty());
+    let line = |text: Option<String>| text.map(|t| excerpt(&t)).filter(|t| !t.is_empty());
+    let people: Vec<PublicKey> = people.into_iter().collect();
+    let mut persons = Vec::new();
+    for keys in people.chunks(PROFILES_AT_ONCE) {
+        let filter = Filter::new().kind(Kind::Metadata).authors(keys.to_vec());
+        let stored = db.query(filter).await?.into_iter();
+        let metadata = stored.filter_map(|profile| {
+            let metadata = Metadata::from_json(&profile.content).ok()?;
+            Some((profile.pubkey, metadata))
+        });
+        let mut metadata: HashMap<PublicKey, Metadata> = metadata.collect();
+        persons.extend(keys.iter().map(|pubkey| {
+            let profile = metadata.remove(pubkey).unwrap_or_default();
             Person {
-                pubkey,
+                pubkey: *pubkey,
                 name: line(profile.display_name).or(line(profile.name)),
                 nip05: line(profile.nip05),
                 about: line(profile.about),
@@ -345,12 +753,15 @@ async fn profiles(db: &NostrLmdb, people: BTreeSet<PublicKey>) -> Result<Vec<Per
                     .picture
                     .filter(|url| url.starts_with("https://") && url.len() <= MAX_URL_CHARS),
             }
-        })
-        .collect())
+        }));
+    }
+    Ok(persons)
 }
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     #[tokio::test]
@@ -475,6 +886,104 @@ mod tests {
             unlisted[0]["engagement"][0]["proof"],
             from_the_network.id.to_hex()
         );
+
+        drop(db);
+        std::fs::remove_dir_all(path)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn shows_who_follows_and_answered_the_people_around_a_list() -> Result<()> {
+        let path =
+            std::env::temp_dir().join(format!("agate-test-{}", Keys::generate().public_key()));
+        let db = NostrLmdb::open(&path).await?;
+        let [seed, creator, reader, poster, listener] = std::array::from_fn(|_| Keys::generate());
+        let key = |keys: &Keys| keys.public_key().to_hex();
+
+        let theme = EventBuilder::new(List::Themes.kind(), "")
+            .tag(Tag::identifier("dusk"))
+            .finalize(&creator)?;
+        let on = |event: &Event, by: &Keys| {
+            let reaction = EventBuilder::new(Kind::Reaction, "+").tag(Tag::event(event.id));
+            reaction.finalize(by)
+        };
+        let by_reader = on(&theme, &reader)?;
+        let answer = on(&by_reader, &creator)?;
+        for event in [&theme, &on(&theme, &seed)?, &by_reader, &answer] {
+            db.save_event(event).await?;
+        }
+        let following = |by: &Keys, followed: &Keys| {
+            let list = EventBuilder::new(Kind::ContactList, "");
+            list.tag(Tag::public_key(followed.public_key()))
+                .finalize(by)
+        };
+        let follows = Follows::open(&path.join("follows"))?;
+        let by_creator = following(&creator, &poster)?;
+        follows.save(&by_creator)?;
+        follows.save(&following(&reader, &listener)?)?;
+        // Nothing says that the listener is worth anything: who they follow is no proof.
+        follows.save(&following(&listener, &poster)?)?;
+
+        let out = path.join("site");
+        let rules = Rules {
+            seeds: vec![seed.public_key()],
+            exclusions: Exclusions::default(),
+            min_engagers: 1,
+        };
+        let journal = Journal::load(&path.join("journal.jsonl"))?;
+        // Left by a halo that was larger.
+        let stale = out.join("halo/themes/1.json");
+        std::fs::create_dir_all(stale.parent().unwrap())?;
+        std::fs::write(&stale, "[]")?;
+        run(&db, &follows, &rules, &journal, &out).await?;
+        assert!(!stale.exists());
+
+        let read = |name: &str| -> Result<serde_json::Value> {
+            let file = std::fs::read(out.join(format!("{name}.json")))?;
+            Ok(serde_json::from_slice(&file)?)
+        };
+        let shard = |keys: &Keys| read(&format!("keys/{}", &key(keys)[..2]));
+        let person = |keys: &Keys| -> Result<serde_json::Value> {
+            let shard = shard(keys)?;
+            let mut people = shard["people"].as_array().unwrap().iter();
+            let person = people.find(|person| person["pubkey"] == key(keys));
+            Ok(person.unwrap().clone())
+        };
+
+        let of_reader = person(&reader)?;
+        assert_eq!(of_reader["answers"][0]["by"], key(&creator));
+        assert_eq!(of_reader["answers"][0]["proof"], answer.id.to_hex());
+        let engaged = &of_reader["engaged"]["themes"];
+        assert_eq!(engaged["people"], 1);
+        assert_eq!(engaged["deeds"][0]["proof"], by_reader.id.to_hex());
+        let work = engaged["deeds"][0]["work"].as_u64().unwrap() as usize;
+        assert_eq!(shard(&reader)?["works"][work]["by"], key(&creator));
+
+        // Each halo says whose it is.
+        let of_poster = person(&poster)?;
+        assert_eq!(of_poster["halos"], json!({ "themes": 1 }));
+        assert_eq!(of_poster["network"], json!([key(&creator)[..KEY_START]]));
+        assert!(of_poster.get("engagers").is_none());
+        let of_listener = person(&listener)?;
+        assert_eq!(of_listener["halos"], json!({ "themes-engagers": 1 }));
+        assert_eq!(of_listener["engagers"], json!([key(&reader)[..KEY_START]]));
+
+        let followers = read("followers")?;
+        let mut followers = followers.as_array().unwrap().iter();
+        let creators = followers.find(|by| by["pubkey"] == key(&creator)).unwrap();
+        assert_eq!(creators["proof"], by_creator.id.to_hex());
+        assert!(!followers.any(|by| by["pubkey"] == key(&listener)));
+
+        let sizes = read("around")?["lists"]["themes"].clone();
+        assert_eq!(
+            sizes,
+            json!({ "engagers": 2, "halo": 1, "engagers_halo": 1 })
+        );
+        assert_eq!(read("engagers/themes")?.as_array().unwrap().len(), 2);
+        assert_eq!(read("halo/themes")?, json!({ key(&poster): 1 }));
+        assert_eq!(read("halo/themes/0")?[0]["pubkey"], key(&poster));
+        assert_eq!(read("halo/themes-engagers/0")?[0]["pubkey"], key(&listener));
+        assert_eq!(read("names")?.as_array().unwrap().len(), 4);
 
         drop(db);
         std::fs::remove_dir_all(path)?;

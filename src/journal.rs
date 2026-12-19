@@ -17,8 +17,8 @@ pub const MONTH: u64 = 30 * DAY;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Step {
-    /// Its relay list and its profile.
-    Relays,
+    /// Its relay list and its profile, for a key that the store keeps them of.
+    Introduction,
     /// Who it follows.
     Follows,
     /// What it did since the last time.

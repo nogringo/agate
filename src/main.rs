@@ -1,4 +1,5 @@
 mod authors;
+mod circles;
 mod exclusions;
 mod files;
 mod follows;
@@ -7,6 +8,7 @@ mod journal;
 mod list;
 mod network;
 mod outbox;
+mod people;
 mod queue;
 mod review;
 mod seeds;
@@ -48,7 +50,8 @@ struct Cli {
     exclusions: PathBuf,
 
     /// How many independent keys must engage with the work of an author: seeds and listed
-    /// keys, from outside the author's own group
+    /// keys, from outside the author's own group. Also how many must follow or answer the
+    /// people around the lists
     #[arg(long, global = true, default_value_t = 2, value_parser = clap::value_parser!(u8).range(1..))]
     min_engagers: u8,
 
@@ -97,6 +100,32 @@ enum Command {
         #[arg(long)]
         limit: Option<usize>,
     },
+    /// Print the people who engage with the works of a list, and that keys of the network
+    /// follow or answered
+    Engagers {
+        /// Which works they engage with
+        #[arg(long, value_enum, default_value_t = List::Articles)]
+        list: List,
+
+        /// Print them as JSON, with the ids of the events that prove it
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print the halo of a list: the keys that several people on it follow
+    Halo {
+        /// Which list
+        #[arg(long, value_enum, default_value_t = List::Articles)]
+        list: List,
+
+        /// The halo of the people who engage with the works of the list, instead of the halo
+        /// of the list itself
+        #[arg(long)]
+        engagers: bool,
+
+        /// Print it as JSON, with the ids of the follow lists that prove it
+        #[arg(long)]
+        json: bool,
+    },
     /// Write the lists as JSON for the website in `site/`
     Site {
         /// Where the website reads its data
@@ -116,7 +145,8 @@ async fn main() -> Result<()> {
         min_engagers: cli.min_engagers.into(),
     };
     let journal = cli.db.join("journal.jsonl");
-    let follows = &Follows::open(&cli.db.join("follows"))?;
+    // Reading all of them takes seconds, and the lists of works do not need them.
+    let follows = || Follows::open(&cli.db.join("follows"));
 
     match cli.command {
         Command::Sync {
@@ -133,12 +163,20 @@ async fn main() -> Result<()> {
                 time: minutes.map(|minutes| Duration::from_secs(minutes * 60)),
                 site: site.as_deref(),
             };
-            sync::run(&db, follows, &mut Journal::load(&journal)?, &scope).await
+            sync::run(&db, &follows()?, &mut Journal::load(&journal)?, &scope).await
         }
         Command::Review { list, limit } => review::run(&db, list, rules, limit).await,
         Command::Authors { list, json } => authors::run(&db, list, rules, json).await,
+        Command::Engagers { list, json } => {
+            people::engagers(&db, &follows()?, rules, list, json).await
+        }
+        Command::Halo {
+            list,
+            engagers,
+            json,
+        } => people::halo(&db, &follows()?, rules, list, engagers, json).await,
         Command::Site { out } => {
-            site::run(&db, follows, rules, &Journal::load(&journal)?, &out).await
+            site::run(&db, &follows()?, rules, &Journal::load(&journal)?, &out).await
         }
     }
 }

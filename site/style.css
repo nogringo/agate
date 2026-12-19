@@ -226,6 +226,35 @@ code {
   font-weight: 400;
 }
 
+/* The rings of a list: its people and their halo, those who engage and theirs. */
+
+.rings {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem 1.5rem;
+  margin-top: 1.25rem;
+  border-bottom: 1px solid var(--line);
+}
+
+.rings a {
+  margin-bottom: -1px;
+  padding-block: 0.4rem;
+  border-bottom: 3px solid transparent;
+  color: var(--soft);
+  font-weight: 500;
+  text-decoration: none;
+}
+
+.rings a:hover {
+  color: var(--ink);
+}
+
+.rings a[aria-current] {
+  border-color: var(--reaction);
+  color: var(--ink);
+  font-weight: 650;
+}
+
 #lookup {
   flex: 0 1 19rem;
   min-width: 14rem;
@@ -668,6 +697,25 @@ h3 {
 
 .acts {
   margin: 0.5rem 0 0 3.25rem;
+}
+
+.acts.flush {
+  max-width: 50rem;
+  margin-left: 0.5rem;
+}
+
+.sum.spaced {
+  max-width: 30em;
+  margin-top: 1.5rem;
+}
+
+.follower {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 1rem;
+  padding: 0.6rem 0.5rem;
+  border-bottom: 1px solid var(--line);
 }
 
 .act {

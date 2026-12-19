@@ -28,14 +28,26 @@ const PAGE = 200;
 const ACTS_SHOWN = 3;
 const RESULTS_SHOWN = 100;
 const NAMES_SHOWN = 5;
+const VOUCHERS_SHOWN = 10;
+const HALOS_NAMED = 3;
+// How much of a key src/site.rs writes to name a follower.
+const KEY_START = 16;
 
 const view = document.getElementById("view");
 const nav = document.getElementById("lists");
 const foot = document.getElementById("foot");
 const input = document.getElementById("q");
 
+// Two halos never mix: following those who engage is worth less than following the list.
+const HALOS = [
+  ...LISTS.map((list) => ({ id: list.id, list, ring: "halo", whose: list.title.toLowerCase() })),
+  ...LISTS.filter((list) => !list.ofTheNetwork).map((list) => ({ id: `${list.id}-engagers`, list, ring: "engagers-halo", whose: `people who engage with ${list.works}` })),
+];
+
 const people = new Map();
 let journal = null;
+// How many people are around each list. Who they are comes in other files.
+let around = null;
 // When each key of the network was last read.
 const lastRead = new Map();
 // What was decided by hand: keys taken out, keys whose engagement no longer counts, and
@@ -72,6 +84,10 @@ function sentence(parts) {
   return `${parts.slice(0, -1).join(", ")} and ${parts.at(-1)}`;
 }
 
+function tally(counts) {
+  return counts.map((n, action) => n && count(n, ACTIONS[action].one, ACTIONS[action].many)).filter(Boolean);
+}
+
 function breakdown(counts) {
   return counts
     .map((n, action) => n && `${fmt(n)} ${ACTIONS[action].did}`)
@@ -80,19 +96,30 @@ function breakdown(counts) {
 }
 
 // `on` holds the lists a key is on, `off` the ones it got engagement for without making it.
-const stranger = (pubkey) => ({ pubkey, npub: encode("npub", pubkey), on: new Map(), off: new Map(), gave: [] });
+function stranger(pubkey) {
+  let npub;
+  return {
+    pubkey,
+    // Names bring tens of thousands of keys in, and few of them are shown.
+    get npub() {
+      return (npub ??= encode("npub", pubkey));
+    },
+    on: new Map(),
+    off: new Map(),
+    gave: [],
+  };
+}
+const known = (pubkey) => people.get(pubkey) ?? stranger(pubkey);
+const ofTheNetwork = (who) => seedKeys.has(who.pubkey) || who.on.size > 0;
 
 function person(key) {
-  let known = people.get(key.pubkey);
-  if (!known) {
-    known = stranger(key.pubkey);
-    people.set(key.pubkey, known);
-  }
-  if (key.name) known.name = key.name;
-  if (key.nip05) known.nip05 = key.nip05.replace(/^_@/, "");
-  if (key.about) known.about = key.about;
-  if (key.picture?.startsWith("https://")) known.picture = key.picture;
-  return known;
+  const who = known(key.pubkey);
+  people.set(key.pubkey, who);
+  if (key.name) who.name = key.name;
+  if (key.nip05) who.nip05 = key.nip05.replace(/^_@/, "");
+  if (key.about) who.about = key.about;
+  if (key.picture?.startsWith("https://")) who.picture = key.picture;
+  return who;
 }
 
 function member(list, keys, raw, listed) {
@@ -136,13 +163,38 @@ async function read(name) {
   }
 }
 
+// The files about the people around the lists weigh tens of megabytes together, so each one is
+// read when a page needs it.
+const files = new Map();
+const awaited = new Map();
+
+// Gives what `shape` made of a file, `null` when it is missing, or `undefined` while it is on
+// its way: `ready` is called once it is there, unless the reader left the page.
+function need(name, shape, ready) {
+  if (!files.has(name)) {
+    files.set(name, undefined);
+    read(name).then((data) => {
+      files.set(name, data && shape(data));
+      const then = awaited.get(name) ?? [];
+      awaited.delete(name);
+      then.forEach((ready) => ready());
+    });
+  }
+  if (files.get(name) === undefined) awaited.set(name, new Set(awaited.get(name)).add(ready));
+  return files.get(name);
+}
+
+const again = () => render({ still: true });
+
 async function load() {
-  const [log, ...files] = await Promise.all(["journal", ...LISTS.map((list) => list.id)].map(read));
+  const [log, sizes, ...lists] = await Promise.all(["journal", "around", ...LISTS.map((list) => list.id)].map(read));
+  around = sizes;
   LISTS.forEach((list, i) => {
-    const data = files[i];
+    const data = lists[i];
     list.data = data;
     list.members = [];
     list.unlisted = [];
+    list.around = { engagers: { sort: "most", actions: new Set(), limit: PAGE }, halo: { limit: PAGE }, "engagers-halo": { limit: PAGE } };
     if (!data) return;
     const keys = data.keys.map(person);
     list.members = data.members.map((raw) => member(list, keys, raw, true));
@@ -161,7 +213,35 @@ async function load() {
     journal = { ...log, visits };
     for (const [i, when] of Object.entries(log.read)) lastRead.set(keys[i].pubkey, when);
   }
-  return files.some(Boolean);
+  return lists.some(Boolean);
+}
+
+// What the page of a key shows when it is around a list.
+function neighbour(pubkey) {
+  const shard = need(`keys/${pubkey.slice(0, 2)}`, (data) => data, again);
+  const raw = shard?.people.find((key) => key.pubkey === pubkey);
+  if (raw) person(raw);
+  const engaged = LISTS.filter((list) => raw?.engaged?.[list.id]).map((list) => {
+    const { counts, people: met, deeds } = raw.engaged[list.id];
+    const does = deeds.map((deed) => {
+      const work = shard.works[deed.work];
+      return { ...deed, text: deed.text ?? "", work: { ...work, by: known(work.by) } };
+    });
+    return { list, met, deeds: does, ...tallied(counts) };
+  });
+  return {
+    state: shard ? "ready" : shard === null ? "missing" : "loading",
+    engaged,
+    halos: HALOS.filter((halo) => raw?.halos?.[halo.id]).map((halo) => ({ ...halo, followers: raw.halos[halo.id] })),
+    answers: (raw?.answers ?? []).map((answer) => ({ ...answer, text: answer.text ?? "", person: known(answer.by) })),
+    network: raw?.network ?? [],
+    engagers: raw?.engagers ?? [],
+  };
+}
+
+function tallied(byAction) {
+  const counts = ACTIONS.map((_, action) => byAction[action] ?? 0);
+  return { counts, total: counts.reduce((a, b) => a + b, 0) };
 }
 
 function avatar(who, size = "") {
@@ -185,16 +265,99 @@ function identity(who) {
   );
 }
 
-function strip(made, most) {
-  const bar = h("span", { class: "strip", role: "img", "aria-label": breakdown(made.counts), title: breakdown(made.counts) });
-  if (made.engagers.length) bar.style.width = `${Math.max(6, Math.sqrt(made.engagers.length / most) * 100)}%`;
-  made.counts.forEach((n, action) => {
+function strip(counts, size, most, title, hue = "a") {
+  const bar = h("span", { class: "strip", role: "img", "aria-label": title, title });
+  if (size) bar.style.width = `${Math.max(6, Math.sqrt(size / most) * 100)}%`;
+  counts.forEach((n, i) => {
     if (!n) return;
-    const part = h("span", { class: `a${action}` });
+    const part = h("span", { class: `${hue}${i}` });
     part.style.flexGrow = n;
     bar.append(part);
   });
   return h("span", { class: "strip-track" }, bar);
+}
+
+// Draws the items that `shown` picks, a page at a time.
+function paged(state, all, shown, row) {
+  const rows = h("ol", { class: "rows" });
+  const status = h("p", { class: "status", "aria-live": "polite" });
+  const more = h("button", { class: "more", type: "button" });
+  const draw = () => {
+    const picked = shown();
+    status.textContent = !picked.length
+      ? "No one matches. Loosen a filter to see more."
+      : picked.length < all.length
+        ? `${fmt(picked.length)} of ${fmt(all.length)} match.`
+        : "";
+    rows.replaceChildren(...picked.slice(0, state.limit).map((item, i) => h("li", {}, row(item, i))));
+    more.hidden = picked.length <= state.limit;
+    more.textContent = `Show ${fmt(Math.min(PAGE, picked.length - state.limit))} more`;
+  };
+  more.addEventListener("click", () => {
+    state.limit += PAGE;
+    draw();
+  });
+  return { rows, status, more, draw };
+}
+
+function actionChips(state, names, having, draw) {
+  return ACTIONS.map((action, i) => {
+    if (!(action.many in names)) return null;
+    const chip = h(
+      "button",
+      { type: "button", class: `chip a${i}`, "aria-pressed": String(state.actions.has(i)) },
+      h("span", { class: "swatch" }),
+      `${action.did} `,
+      h("span", { class: "n" }, fmt(having(i))),
+    );
+    chip.addEventListener("click", () => {
+      if (!state.actions.delete(i)) state.actions.add(i);
+      chip.setAttribute("aria-pressed", String(state.actions.has(i)));
+      state.limit = PAGE;
+      draw();
+    });
+    return chip;
+  });
+}
+
+function picker(state, field, options, draw) {
+  const control = h(
+    "select",
+    {},
+    options.map(([value, text]) => h("option", { value, selected: String(state[field]) === String(value) }, text)),
+  );
+  control.addEventListener("change", () => {
+    state[field] = typeof state[field] === "number" ? Number(control.value) : control.value;
+    state.limit = PAGE;
+    draw();
+  });
+  return control;
+}
+
+function rings(list, ring) {
+  const sizes = around?.lists[list.id];
+  const tabs = [
+    ["", list.title, list.members.length],
+    ["halo", "Halo", sizes?.halo],
+    ...(list.ofTheNetwork
+      ? []
+      : [
+          ["engagers", "Who engages", sizes?.engagers],
+          ["engagers-halo", "Their halo", sizes?.engagers_halo],
+        ]),
+  ];
+  return h(
+    "nav",
+    { class: "rings", "aria-label": "Around this list" },
+    tabs.map(([id, name, n]) =>
+      h(
+        "a",
+        { href: `#/${list.id}${id && `/${id}`}`, "aria-current": ring === id ? "page" : null },
+        name,
+        n != null && [" ", h("span", { class: "n" }, fmt(n))],
+      ),
+    ),
+  );
 }
 
 const SORTS = {
@@ -210,7 +373,7 @@ const SORTS = {
 function listView(list) {
   document.title = `${list.title}, Agate`;
   const { data, members, state } = list;
-  const intro = h("header", { class: "intro" }, h("h1", {}, list.title));
+  const intro = h("header", { class: "intro" }, h("h1", {}, list.title), rings(list, ""));
   if (!data) {
     return [intro, h("p", { class: "notice" }, "The data for this list is missing. Run ", h("code", {}, "agate site"), " to build it.")];
   }
@@ -228,77 +391,23 @@ function listView(list) {
   if (!members.length) return [intro, h("p", { class: "notice" }, "No one is on this list yet.")];
 
   const most = Math.max(...members.map((made) => made.engagers.length));
-  const rows = h("ol", { class: "rows" });
-  const status = h("p", { class: "status", "aria-live": "polite" });
-  const more = h("button", { class: "more", type: "button" });
-
-  const draw = () => {
-    const shown = members
+  const shown = () =>
+    members
       .filter((made) => made.engagers.length >= state.min && [...state.actions].every((action) => made.counts[action]))
       .sort(SORTS[state.sort].by);
-    status.textContent = !shown.length
-      ? "No one matches. Loosen a filter to see more."
-      : shown.length < members.length
-        ? `${fmt(shown.length)} of ${fmt(members.length)} match.`
-        : "";
-    rows.replaceChildren(
-      ...shown.slice(0, state.limit).map((made, i) =>
-        h(
-          "li",
-          {},
-          h(
-            "a",
-            { class: "row", href: `#/key/${made.person.npub}` },
-            h("span", { class: "rank" }, fmt(i + 1)),
-            avatar(made.person),
-            identity(made.person),
-            h("span", { class: "made" }, count(made.workCount, list.work, list.works)),
-            strip(made, most),
-            h("span", { class: "keys" }, fmt(made.engagers.length), h("span", { class: "hidden" }, " keys engaged")),
-          ),
-        ),
-      ),
-    );
-    more.hidden = shown.length <= state.limit;
-    more.textContent = `Show ${fmt(Math.min(PAGE, shown.length - state.limit))} more`;
-  };
-  more.addEventListener("click", () => {
-    state.limit += PAGE;
-    draw();
-  });
-
-  const chips = ACTIONS.map((action, i) => {
-    if (!(action.many in data.events)) return null;
-    const having = members.filter((made) => made.counts[i]).length;
-    const chip = h(
-      "button",
-      { type: "button", class: `chip a${i}`, "aria-pressed": String(state.actions.has(i)) },
-      h("span", { class: "swatch" }),
-      `${action.did} `,
-      h("span", { class: "n" }, fmt(having)),
-    );
-    chip.addEventListener("click", () => {
-      if (!state.actions.delete(i)) state.actions.add(i);
-      chip.setAttribute("aria-pressed", String(state.actions.has(i)));
-      state.limit = PAGE;
-      draw();
-    });
-    return chip;
-  });
-
-  const select = (field, options) => {
-    const control = h(
-      "select",
-      {},
-      options.map(([value, text]) => h("option", { value, selected: String(state[field]) === String(value) }, text)),
-    );
-    control.addEventListener("change", () => {
-      state[field] = field === "min" ? Number(control.value) : control.value;
-      state.limit = PAGE;
-      draw();
-    });
-    return control;
-  };
+  const { rows, status, more, draw } = paged(state, members, shown, (made, i) =>
+    h(
+      "a",
+      { class: "row", href: `#/key/${made.person.npub}` },
+      h("span", { class: "rank" }, fmt(i + 1)),
+      avatar(made.person),
+      identity(made.person),
+      h("span", { class: "made" }, count(made.workCount, list.work, list.works)),
+      strip(made.counts, made.engagers.length, most, breakdown(made.counts)),
+      h("span", { class: "keys" }, fmt(made.engagers.length), h("span", { class: "hidden" }, " keys engaged")),
+    ),
+  );
+  const chips = actionChips(state, data.events, (i) => members.filter((made) => made.counts[i]).length, draw);
   const floors = [1, 2, 3, 5, 10, 20].filter((n) => n > list.floor && n <= most);
   const atLeast = (n) => (n ? `${count(n, "key", "keys")} or more` : "any number of keys");
   const sorts = Object.entries(SORTS).map(([id, sort]) => [id, typeof sort.name === "string" ? sort.name : sort.name(list)]);
@@ -313,8 +422,8 @@ function listView(list) {
       h(
         "div",
         { class: "picks" },
-        h("label", {}, "Engaged by ", select("min", [list.floor, ...floors].map((n) => [n, atLeast(n)]))),
-        h("label", {}, "Sort by ", select("sort", sorts)),
+        h("label", {}, "Engaged by ", picker(state, "min", [list.floor, ...floors].map((n) => [n, atLeast(n)]), draw)),
+        h("label", {}, "Sort by ", picker(state, "sort", sorts, draw)),
       ),
     ),
     status,
@@ -336,6 +445,166 @@ function listView(list) {
   ];
 }
 
+const vouched = (list) => (list.data?.min_engagers > 1 ? `${fmt(list.data.min_engagers)} independent keys` : "one key");
+
+const missing = (what) => [`${what} could not be read. Reload the page, or run `, h("code", {}, "agate site"), " to write them again."];
+
+const ENGAGER_SORTS = {
+  most: { name: "Most engagement", by: (a, b) => b.total - a.total },
+  people: { name: "Most people engaged with", by: (a, b) => b.people - a.people },
+  recent: { name: "Latest engagement", by: (a, b) => b.at - a.at },
+  name: { name: "Name", by: SORTS.name.by },
+};
+
+function engagersView(list) {
+  const title = `People who engage with ${list.works}`;
+  document.title = `${title}, Agate`;
+  const { data } = list;
+  const state = list.around.engagers;
+  const intro = h("header", { class: "intro" }, h("h1", {}, title), rings(list, "engagers"));
+  const shape = (rows) => rows.map((row) => ({ person: person(row), people: row.people, at: row.at, ...tallied(row.counts) }));
+  const engagers = need(`engagers/${list.id}`, shape, again);
+  if (!engagers || !data) return [intro, h("p", { class: "notice" }, engagers === undefined ? "Loading the people who engage..." : missing("The people who engage"))];
+  const inside = engagers.filter((made) => ofTheNetwork(made.person)).length;
+  intro.append(
+    h(
+      "p",
+      { class: "lede" },
+      `${count(engagers.length, "person", "people")} engaged with the ${list.works} of someone on the list. ${fmt(inside)} belong to the network, and ${vouched(list)} of the network follow or answered each of the ${fmt(engagers.length - inside)} others. They bring no one onto a list.`,
+    ),
+  );
+  if (!engagers.length) return [intro, h("p", { class: "notice" }, "No one is on this list yet.")];
+
+  const most = Math.max(...engagers.map((made) => made.total));
+  const shown = () =>
+    engagers.filter((made) => [...state.actions].every((action) => made.counts[action])).sort(ENGAGER_SORTS[state.sort].by);
+  const { rows, status, more, draw } = paged(state, engagers, shown, (made, i) =>
+    h(
+      "a",
+      { class: "row", href: `#/key/${made.person.npub}` },
+      h("span", { class: "rank" }, fmt(i + 1)),
+      avatar(made.person),
+      identity(made.person),
+      h("span", { class: "made" }, count(made.people, "person", "people")),
+      strip(made.counts, made.total, most, sentence(tally(made.counts))),
+      h("span", { class: "keys" }, fmt(made.total), h("span", { class: "hidden" }, " engagements")),
+    ),
+  );
+  draw();
+  return [
+    intro,
+    h(
+      "div",
+      { class: "tools" },
+      h(
+        "div",
+        { class: "chips", role: "group", "aria-label": "Only keep people who" },
+        h("span", { class: "hint" }, "They"),
+        actionChips(state, data.events, (i) => engagers.filter((made) => made.counts[i]).length, draw),
+      ),
+      h("div", { class: "picks" }, h("label", {}, "Sort by ", picker(state, "sort", Object.entries(ENGAGER_SORTS).map(([id, sort]) => [id, sort.name]), draw))),
+    ),
+    status,
+    h(
+      "div",
+      { class: "cols", "aria-hidden": "true" },
+      h("span", { class: "col-who" }, "Person"),
+      h("span", { class: "col-made" }, "Engaged with"),
+      h("span", { class: "col-keys" }, "What they did"),
+    ),
+    rows,
+    more,
+    h("p", { class: "source" }, h("a", { href: `data/engagers/${list.id}.json`, download: true }, "Download these people as JSON")),
+  ];
+}
+
+function haloView(list, ring) {
+  const { id, whose } = HALOS.find((halo) => halo.list === list && halo.ring === ring);
+  const title = `Halo of the ${whose}`;
+  document.title = `${title}, Agate`;
+  const state = list.around[ring];
+  const sizes = around?.lists[list.id];
+  const intro = h("header", { class: "intro" }, h("h1", {}, title), rings(list, ring));
+  if (!sizes || !list.data) return [intro, h("p", { class: "notice" }, missing("The people in this halo"))];
+
+  const inner = ring === "halo";
+  const total = inner ? sizes.halo : sizes.engagers_halo;
+  const least = list.data.min_engagers;
+  intro.append(
+    h(
+      "p",
+      { class: "lede" },
+      `${count(total, "key", "keys")}, each followed by at least ${least > 1 ? fmt(least) : "one"} of the ${fmt(inner ? list.members.length : sizes.engagers)} ${whose}. `,
+      inner
+        ? "The halo is there for the people who only post notes, and it brings no one onto a list."
+        : `It is easier to get into than the halo of the ${list.title.toLowerCase()}, since most of these people are on no list themselves. It brings no one onto a list either.`,
+    ),
+  );
+  if (!total) return [intro, h("p", { class: "notice" }, "No one is in this halo yet.")];
+
+  const shape = (rows) => rows.map((row) => ({ ...row, person: person(row) }));
+  const row = ({ person: who, followers, engages }, i, most) =>
+    h(
+      "a",
+      { class: "row", href: `#/key/${who.npub}` },
+      h("span", { class: "rank" }, fmt(i + 1)),
+      avatar(who),
+      identity(who),
+      h("span", { class: "made" }, who.on.size ? "On a list" : engages ? "Engages too" : ""),
+      strip([followers], followers, most, count(followers, "follower", "followers"), "n"),
+      h("span", { class: "keys" }, fmt(followers), h("span", { class: "hidden" }, " followers")),
+    );
+  const rows = h("ol", { class: "rows" });
+  const status = h("p", { class: "status", "aria-live": "polite" });
+  const more = h("button", { class: "more", type: "button" });
+  const draw = () => {
+    // A sync may have moved someone from a page to the next one since the first was read.
+    const found = new Map();
+    let page = 0;
+    let part;
+    do {
+      part = need(`halo/${id}/${page}`, shape, draw);
+      for (const followed of part ?? []) if (!found.has(followed.person)) found.set(followed.person, followed);
+      page++;
+    } while (part && found.size < state.limit && page * around.halo_page < total);
+
+    const drawn = [...found.values()].slice(rows.children.length, state.limit);
+    const most = found.values().next().value?.followers;
+    rows.append(...drawn.map((followed, i) => h("li", {}, row(followed, rows.children.length + i, most))));
+    status.replaceChildren(...[part === null ? missing("The rest of this halo") : part === undefined ? "Loading..." : ""].flat());
+    const left = total - rows.children.length;
+    more.hidden = !part || left <= 0;
+    more.textContent = `Show ${fmt(Math.min(PAGE, left))} more`;
+  };
+  more.addEventListener("click", () => {
+    state.limit += PAGE;
+    draw();
+  });
+  draw();
+  return [
+    intro,
+    h(
+      "div",
+      { class: "cols", "aria-hidden": "true" },
+      h("span", { class: "col-who" }, "Person"),
+      h("span", { class: "col-keys" }, inner ? `${list.title} who follow them` : "People who engage and follow them"),
+    ),
+    rows,
+    status,
+    more,
+    h("p", { class: "source" }, h("a", { href: `data/halo/${id}.json`, download: true }, "Download the keys of this halo as JSON")),
+  ];
+}
+
+function proofLink(proof, at) {
+  return h(
+    "span",
+    { class: "when" },
+    day(at),
+    h("a", { class: "proof", href: `${VIEWER}/${encode("note", proof)}`, rel: "noopener", title: `Event ${proof}` }, "Proof"),
+  );
+}
+
 function actLine(act, list) {
   const said = act.action === 2 ? (act.text === "+" ? "" : act.text) : act.text;
   return h(
@@ -349,13 +618,9 @@ function actLine(act, list) {
       said && (act.action === 2 ? ` ${said}` : [" ", h("q", {}, said)]),
       act.action === 4 ? " " : " on ",
       h("a", { href: act.work.url, rel: "noopener" }, act.work.title || `an untitled ${list.work}`),
+      act.work.by && [" by ", h("a", { href: `#/key/${act.work.by.npub}` }, label(act.work.by))],
     ),
-    h(
-      "span",
-      { class: "when" },
-      day(act.at),
-      h("a", { class: "proof", href: `${VIEWER}/${encode("note", act.proof)}`, rel: "noopener", title: `Event ${act.proof}` }, "Proof"),
-    ),
+    proofLink(act.proof, act.at),
   );
 }
 
@@ -412,7 +677,7 @@ function membership(made) {
           !made.listed && ` That makes ${count(made.independent, "independent key", "independent keys")}, and this list asks for ${fmt(list.data.min_engagers)}.`,
         ),
         chained && h("p", { class: "caption" }, "Two keys are independent when the seeds reach each of them by its own chain of engagement, and the two chains share no key."),
-        made.uncounted > 0 && h("p", { class: "caption" }, `Not counted: ${count(made.uncounted, "key", "keys")} that are part of the network only through them, or that were set aside by hand.`),
+        made.uncounted > 0 && h("p", { class: "caption" }, `Not counted: ${count(made.uncounted, "key", "keys")} outside the network, part of it only through them, or set aside by hand.`),
         h(
           "ul",
           { class: "legend" },
@@ -482,13 +747,116 @@ function given(who) {
   );
 }
 
+function engagement(engaged) {
+  if (!engaged.length) return null;
+  return h(
+    "section",
+    { class: "given" },
+    h("h2", {}, "What they did"),
+    engaged.flatMap(({ list, counts, met, total, deeds }) => [
+      h("p", { class: "sum spaced" }, `${sentence(tally(counts))} on the ${list.works} of ${count(met, "person", "people")}.`),
+      h("ul", { class: "acts flush" }, deeds.map((deed) => actLine(deed, list))),
+      total > deeds.length && h("p", { class: "caption" }, `The latest ${fmt(deeds.length)} of ${fmt(total)}.`),
+    ]),
+  );
+}
+
+function halos(near) {
+  if (!near.halos.length) return null;
+  return h(
+    "section",
+    { class: "given" },
+    h("h2", {}, "Halos they are in"),
+    h(
+      "ul",
+      { class: "works" },
+      near.halos.map(({ list, ring, whose, followers }) =>
+        h("li", {}, h("a", { href: `#/${list.id}/${ring}` }, `Halo of the ${whose}`), h("span", { class: "tally" }, `${fmt(followers)} of them ${followers === 1 ? "follows" : "follow"} this key`)),
+      ),
+    ),
+  );
+}
+
+// `starts` holds the first characters of each key, as the file of follow lists is read apart.
+function followersOf(starts) {
+  const follower = ({ person: by, proof, at }) =>
+    h("li", { class: "follower" }, h("a", { class: "by", href: `#/key/${by.npub}` }, avatar(by), identity(by)), proofLink(proof, at));
+  const shape = (rows) => new Map(rows.map((row) => [row.pubkey.slice(0, KEY_START), { person: person(row), proof: row.proof, at: row.at }]));
+  const box = h("div");
+  const draw = () => {
+    const lists = need("followers", shape, draw);
+    if (!lists) {
+      box.replaceChildren(h("p", { class: "caption" }, ...(lists === null ? missing("The follow lists") : ["Loading who they are..."])));
+      return;
+    }
+    const followers = starts.map((start) => lists.get(start)).filter(Boolean).sort(SORTS.name.by);
+    const shown = h("ul", { class: "engagers" }, followers.slice(0, VOUCHERS_SHOWN).map(follower));
+    box.replaceChildren(shown);
+    if (followers.length <= VOUCHERS_SHOWN) return;
+    const rest = h("button", { class: "more", type: "button" }, `Show ${fmt(followers.length - VOUCHERS_SHOWN)} more`);
+    rest.addEventListener("click", () => {
+      shown.append(...followers.slice(VOUCHERS_SHOWN).map(follower));
+      rest.remove();
+    });
+    box.append(rest);
+  };
+  draw();
+  return box;
+}
+
+function vouchers({ answers, network, engagers }) {
+  const answer = ({ person: by, action, text, to, proof, at }) =>
+    h(
+      "li",
+      { class: "engager" },
+      h("a", { class: "by", href: `#/key/${by.npub}` }, avatar(by), identity(by)),
+      h(
+        "ul",
+        { class: "acts" },
+        h(
+          "li",
+          { class: `act a${action}` },
+          h("span", { class: "swatch" }),
+          h(
+            "span",
+            { class: "what" },
+            h("span", { class: "did" }, action === 2 ? "reacted" : "answered"),
+            text && text !== "+" && (action === 2 ? ` ${text}` : [" ", h("q", {}, text)]),
+            " to ",
+            h("a", { href: `${VIEWER}/${encode("note", to)}`, rel: "noopener" }, "what they wrote"),
+          ),
+          proofLink(proof, at),
+        ),
+      ),
+    );
+  const dated = h("p", { class: "caption" }, "The date is that of the whole follow list, the last time it changed.");
+  return [
+    (answers.length > 0 || network.length > 0) &&
+      h(
+        "section",
+        { class: "given" },
+        h("h2", {}, "Who in the network knows them"),
+        answers.length > 0 && [h("h3", {}, `${count(answers.length, "key", "keys")} answered them`), h("ul", { class: "engagers" }, answers.map(answer))],
+        network.length > 0 && [h("h3", {}, `${count(network.length, "key follows", "keys follow")} them`), dated, followersOf(network)],
+      ),
+    engagers.length > 0 &&
+      h(
+        "section",
+        { class: "given" },
+        h("h2", {}, "Who else follows them"),
+        h("p", { class: "caption" }, `${count(engagers.length, "person", "people")} who engage with the works of a list without being on one.`),
+        followersOf(engagers),
+      ),
+  ];
+}
+
 function engagedWith(who) {
   const listed = who.gave.filter(({ member: made }) => made.listed).length;
   if (listed) return `engaged with ${count(listed, "person", "people")} who are`;
   return `engaged with ${count(who.gave.length, "person", "people")} who are not on one either`;
 }
 
-function verdict(who) {
+function verdict(who, near) {
   const on = [...who.on.values()];
   const byHand = [
     seedKeys.has(who.pubkey) && " It is one of the seeds, which the network starts from.",
@@ -497,15 +865,27 @@ function verdict(who) {
   ]
     .filter(Boolean)
     .join("");
-  if (on.length === 1) return `On the ${on[0].list.title.toLowerCase()} list.${byHand}`;
-  if (on.length) return `On ${on.length} lists: ${sentence(on.map((made) => made.list.title.toLowerCase()))}.${byHand}`;
+  const [inner, outer] = [near.halos.filter((halo) => halo.ring === "halo"), near.halos.filter((halo) => halo.ring !== "halo")];
+  const beside = [
+    near.engaged.length && ` One of the people who engage with ${sentence(near.engaged.map(({ list }) => list.works))}.`,
+    inner.length && ` In the halo of ${inner.length > HALOS_NAMED ? `${inner.length} lists` : `the ${sentence(inner.map((halo) => halo.whose))}`}.`,
+    outer.length && ` In the halo of the people who engage with ${outer.length > HALOS_NAMED ? `${outer.length} kinds of works` : sentence(outer.map(({ list }) => list.works))}.`,
+    near.state === "loading" && " Looking at the people around the lists...",
+    near.state === "missing" && " The people around the lists could not be read, so it may be one of them.",
+  ]
+    .filter(Boolean)
+    .join("");
+  if (on.length === 1) return `On the ${on[0].list.title.toLowerCase()} list.${beside}${byHand}`;
+  if (on.length) return `On ${on.length} lists: ${sentence(on.map((made) => made.list.title.toLowerCase()))}.${beside}${byHand}`;
   if (excluded.has(who.pubkey)) return "Taken out by hand. This key is on no list, and its engagement counts for no one.";
-  if (who.off.size) {
-    const had = [...who.off.values()].map(({ list }) => `its ${list.works}`);
-    return `Not on a list. Too few independent keys of the network engaged with ${sentence(had)} so far: the count is below. Unknown is not a no.`;
-  }
-  if (who.gave.length) return `Not on a list. This key is here because it ${engagedWith(who)}. Unknown is not a no.`;
-  return "Unknown. This key is on no list. Unknown is not a no: it only means that no key of the network was seen engaging with an article, a spec, a theme, a repository, a wiki article or an app from this key.";
+  const had = [...who.off.values()].map(({ list }) => `its ${list.works}`);
+  const lacking = `Too few independent keys of the network engaged with ${sentence(had)} so far: the count is below.`;
+  if (near.engaged.length || near.halos.length) return `${beside.trim()}${who.off.size ? ` ${lacking}` : ""}${byHand}`;
+  if (who.off.size) return `Not on a list. ${lacking} Unknown is not a no.${beside}`;
+  if (who.gave.length) return `Not on a list. This key is here because it ${engagedWith(who)}. Unknown is not a no.${beside}`;
+  if (near.state === "loading") return beside.trim();
+  if (near.state === "missing") return `Not on a list.${beside}`;
+  return "Unknown. This key is on no list. Unknown is not a no: it only means that too few keys of the network engaged with its work, answered it or follow it.";
 }
 
 function freshness(who) {
@@ -552,7 +932,8 @@ function journalView() {
 function keyView(npub) {
   const decoded = decode(npub);
   if (decoded?.hrp !== "npub" || decoded.hex.length !== 64) return lost();
-  const who = people.get(decoded.hex) ?? stranger(decoded.hex);
+  const near = neighbour(decoded.hex);
+  const who = known(decoded.hex);
   document.title = `${label(who)}, Agate`;
 
   const copy = h("button", { class: "copy", type: "button" }, "Copy");
@@ -574,11 +955,14 @@ function keyView(npub) {
         who.nip05 && h("p", { class: "handle" }, who.nip05),
         who.about && h("p", { class: "about" }, who.about),
         h("p", { class: "keyline" }, h("code", {}, who.npub), copy, h("a", { href: `${VIEWER}/${who.npub}`, rel: "noopener" }, "Open on njump")),
-        h("p", { class: `verdict ${who.on.size ? "listed" : ""}` }, verdict(who)),
+        h("p", { class: `verdict ${who.on.size || near.engaged.length || near.halos.length ? "listed" : ""}` }, verdict(who, near)),
         freshness(who),
       ),
     ),
     [...who.on.values(), ...who.off.values()].map(membership),
+    engagement(near.engaged),
+    halos(near),
+    vouchers(near),
     given(who),
   ];
 }
@@ -593,23 +977,31 @@ function asKey(text) {
 function searchView(query) {
   document.title = `${query}, Agate`;
   const needle = query.toLowerCase();
+  const shape = (rows) =>
+    new Map(rows.map(([pubkey, name, nip05, engaged, halos, followers]) => [person({ pubkey, name, nip05 }), { engaged, halos, followers }]));
+  const names = need("names", shape, again);
   const reach = (who) => Math.max(0, ...[...who.on.values()].map((made) => made.engagers.length));
+  const followed = (who) => names?.get(who)?.followers ?? 0;
+  const byKey = needle.startsWith("npub1");
   const hits = [...people.values()]
     .filter(
       (who) =>
         who.name?.toLowerCase().includes(needle) ||
         who.nip05?.toLowerCase().includes(needle) ||
-        who.npub.startsWith(needle) ||
+        (byKey && who.npub.startsWith(needle)) ||
         who.pubkey.startsWith(needle),
     )
-    .sort((a, b) => reach(b) - reach(a) || b.gave.length - a.gave.length);
+    .sort((a, b) => reach(b) - reach(a) || b.gave.length - a.gave.length || followed(b) - followed(a));
 
   const intro = h("header", { class: "intro" }, h("h1", { class: "quiet" }, `Matches for "${query}"`));
+  const state = names === undefined ? "Looking through the people around the lists..." : names === null && "Only the lists were searched: the people around them could not be read.";
+  const status = state && h("p", { class: "status" }, state);
   if (!hits.length) {
-    return [intro, h("p", { class: "notice" }, "No name or key on the lists matches. To check a key, paste its whole npub or its 64 hex characters.")];
+    return [intro, status, names !== undefined && h("p", { class: "notice" }, "No name or key on the lists matches. To check a key, paste its whole npub or its 64 hex characters.")];
   }
   return [
     intro,
+    status,
     hits.length > RESULTS_SHOWN && h("p", { class: "status" }, `Showing the first ${RESULTS_SHOWN} of ${fmt(hits.length)}. Type more to narrow it down.`),
     h(
       "ul",
@@ -617,7 +1009,15 @@ function searchView(query) {
       hits.slice(0, RESULTS_SHOWN).map((who) => {
         const on = [...who.on.values()].map((made) => `${made.list.one}, ${count(made.engagers.length, "key", "keys")} engaged`);
         const off = [...who.off.values()].map((made) => `Not on the ${made.list.title.toLowerCase()} list, ${fmt(made.independent)} of ${fmt(made.list.data.min_engagers)} independent keys`);
-        const note = on.length || off.length ? [...on, ...off].join("; ") : `Not on a list, ${engagedWith(who)}`;
+        const near = names?.get(who);
+        const engages = LISTS.filter((list) => near?.engaged.includes(list.id)).map((list) => list.works);
+        const halos = HALOS.filter((halo) => near?.halos.includes(halo.id));
+        const beside = [
+          engages.length && `Engages with ${sentence(engages)}`,
+          halos.length && `In ${count(halos.length, "halo", "halos")}, followed by ${count(near.followers, "key", "keys")}`,
+        ].filter(Boolean);
+        const notes = [...on, ...off, ...beside];
+        const note = notes.length ? notes.join("; ") : who.gave.length ? `Not on a list, ${engagedWith(who)}` : "Not on a list";
         return h("li", {}, h("a", { class: "row result", href: `#/key/${who.npub}` }, avatar(who), identity(who), h("span", { class: "note" }, note)));
       }),
     ),
@@ -636,19 +1036,24 @@ function route() {
   if (kind === "journal") return { kind, id: kind };
   if (kind === "search" && arg.trim()) return { kind, arg: arg.trim(), id: "search" };
   const list = LISTS.find((l) => l.id === kind) ?? (kind === "" ? LISTS[0] : null);
-  return list ? { kind: "list", list, id: list.id } : { kind: "lost", id: "lost" };
+  const ring = list && (arg === "" || arg === "halo" || (!list.ofTheNetwork && arg in LIST_VIEWS));
+  return list && ring ? { kind: "list", list, ring: arg, id: arg ? `${list.id}/${arg}` : list.id } : { kind: "lost", id: "lost" };
 }
 
 const scrolls = new Map();
 let current = null;
 let lastList = LISTS[0].id;
 
-function render({ typing = false } = {}) {
+const LIST_VIEWS = { "": listView, engagers: engagersView, halo: haloView, "engagers-halo": haloView };
+
+function render({ typing = false, still = false } = {}) {
   const from = current;
   const to = route();
   current = null;
+  awaited.clear();
+  if (!still) files.forEach((data, name) => data === null && files.delete(name));
 
-  if (to.kind === "list") lastList = to.list.id;
+  if (to.kind === "list") lastList = to.id;
   if (to.kind !== "search") input.value = "";
   else if (document.activeElement !== input) input.value = to.arg;
 
@@ -665,11 +1070,15 @@ function render({ typing = false } = {}) {
     h("a", { href: "#/journal", "aria-current": to.kind === "journal" ? "page" : null }, "Journal"),
   );
 
-  const views = { list: () => listView(to.list), key: () => keyView(to.arg), search: () => searchView(to.arg), journal: journalView, lost };
+  const views = { list: () => LIST_VIEWS[to.ring](to.list, to.ring), key: () => keyView(to.arg), search: () => searchView(to.arg), journal: journalView, lost };
   const content = views[to.kind]();
   view.replaceChildren(...[content].flat(Infinity).filter(Boolean));
   view.className = to.kind;
 
+  if (still) {
+    current = to;
+    return;
+  }
   // Coming back from a key to its list lands where the reader left it.
   const back = to.kind === "list" && from?.kind === "key";
   scrollTo({ top: back ? (scrolls.get(to.id) ?? 0) : 0, behavior: "instant" });
@@ -717,6 +1126,7 @@ if (await load()) {
   foot.append(
     h("p", {}, "A key is either on a list or unknown, and unknown is not a no. Every membership rests on signed Nostr events: follow a proof link to read one."),
     ...(seeds.length ? [h("p", {}, "The network is ", links(seeds), ` and the keys on the lists. Only its engagement counts: a key gets on a list once ${least} engaged with its work. The reporters are the keys of the network that reported someone.`)] : []),
+    h("p", {}, "Around each list is a halo: the keys that people on the list follow. Around each list of works are the people who engage with them too, with a halo of their own. None of them brings anyone onto a list."),
     ...(excluded.size ? [h("p", {}, "Taken out by hand, with what only they brought in: ", links(excluded), ".")] : []),
     ...(unheardKeys.size ? [h("p", {}, "Still listed, but their engagement was set aside by hand: ", links(unheardKeys), ".")] : []),
     ...(unreliableReporters.size ? [h("p", {}, "Taken off the reporters by hand: ", links(unreliableReporters), ".")] : []),

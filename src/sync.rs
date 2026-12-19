@@ -9,6 +9,7 @@ use futures_util::stream::{self, StreamExt};
 use nostr_lmdb::NostrLmdb;
 use nostr_sdk::prelude::*;
 
+use crate::circles::Circles;
 use crate::follows::Follows;
 use crate::index::{GIT, Index, Rules, patch_subject};
 use crate::journal::{DAY, Entry, Journal, MONTH, Step, WEEK};
@@ -53,10 +54,11 @@ fn works_of(keys: &[PublicKey]) -> Filter {
 /// What the lists read of what each of `keys` did. Each filter has its own budget, so that
 /// the works of a key do not get lost behind its reports or its patches.
 fn done_by(keys: &[PublicKey]) -> Vec<Filter> {
-    let k: Vec<String> = kinds_of_works()
-        .iter()
-        .map(|kind| kind.as_u16().to_string())
-        .collect();
+    let named = |kinds: &[Kind]| -> Vec<String> {
+        let kinds = kinds.iter().map(|kind| kind.as_u16().to_string());
+        kinds.collect()
+    };
+    let k = named(&kinds_of_works());
     let engagement = [
         Filter::new().kind(Kind::Reporting),
         Filter::new().kinds(GIT),
@@ -66,6 +68,15 @@ fn done_by(keys: &[PublicKey]) -> Vec<Filter> {
         Filter::new()
             .kind(Kind::Reaction)
             .custom_tags(SingleLetterTag::LOWERCASE_K, k),
+        // Answers to what others did with a work. A comment on a comment names the work
+        // itself, so the first filter brings it.
+        Filter::new()
+            .kind(Kind::Comment)
+            .custom_tags(SingleLetterTag::UPPERCASE_K, named(&GIT)),
+        Filter::new().kind(Kind::Reaction).custom_tags(
+            SingleLetterTag::LOWERCASE_K,
+            named(&[&GIT[..], &[Kind::Comment]].concat()),
+        ),
     ];
     let engagement = engagement.map(|filter| filter.authors(keys.iter().copied()));
     // A zap receipt is signed by the wallet service. It names the sender in `P`, when it
@@ -105,15 +116,23 @@ fn about(works: &[&Coordinate]) -> Filter {
 
 /// What tells no one which work it is about unless the work is named: nothing sets a
 /// kind:1 reply or a reaction without a `k` tag apart from the rest of what a key wrote.
-/// Only the engagement of `network` counts, so no other is asked for. A zap receipt is
-/// signed by the wallet service, and who sent it is only known once it is read.
-fn engagement_with(works: &[&Coordinate], network: &[PublicKey]) -> Vec<Filter> {
+/// A zap receipt is signed by the wallet service, and who sent it is only known once it is
+/// read. The engagement of `network` is asked for on its own, so that no flood hides it.
+/// That of everyone else is only of use for the works of the people listed.
+fn engagement_with(works: &[&Coordinate], network: &[PublicKey], listed: bool) -> Vec<Filter> {
     let mut filters = Vec::new();
     for batch in batches(works.iter().copied()) {
         let notes = about(&batch).kinds([Kind::TextNote, Kind::Reaction]);
         let signers = network.chunks(AUTHORS_PER_REQUEST);
         filters.extend(signers.map(|keys| notes.clone().authors(keys.iter().copied())));
         filters.push(about(&batch).kind(Kind::ZapReceipt));
+        if listed {
+            let addresses = batch.iter().map(|work| work.to_string());
+            let comments = Filter::new().kind(Kind::Comment);
+            filters.push(comments.custom_tags(SingleLetterTag::UPPERCASE_A, addresses));
+            filters.push(notes);
+            filters.push(about(&batch).kinds(GIT));
+        }
     }
     filters
 }
@@ -300,28 +319,51 @@ pub async fn run(
     let mut unanswered = HashSet::new();
     loop {
         let (indexes, network) = Index::all(db, rules).await?;
-        let queue = Queue::new(db, follows, &network, &rules.exclusions).await?;
-        sweep(db, &indexes, &network, &queue).await?;
-        follows.sweep(&queue.members)?;
+        let followers = follows.followers();
+        let circles = Circles::new(db, &indexes, &network, &followers, rules).await?;
+        let queue = Queue::new(db, &followers, &network, &circles, &rules.exclusions).await?;
+        let lists = site::Lists {
+            indexes: &indexes,
+            network: &network,
+            circles: &circles,
+            followers: &followers,
+            queue: &queue,
+        };
+        sweep(db, &indexes, &network, &circles, &queue).await?;
+        follows.sweep(&queue.members.union(&queue.engagers).copied().collect())?;
         journal.follow(&queue.members, Timestamp::now())?;
         if let Some(out) = scope.site {
-            site::write(db, rules, &indexes, &queue, journal, out).await?;
+            site::write(db, rules, &lists, journal, out).await?;
         }
-        drop(indexes);
 
-        if scope.time.is_some_and(|time| started.elapsed() >= time) {
-            eprintln!("time is up, the next sync goes on from here");
-            break;
-        }
         let now = Timestamp::now();
-        let Some(batch) = queue.next(journal, &unanswered, now) else {
-            eprintln!("every key was read recently");
+        let over = scope.time.is_some_and(|time| started.elapsed() >= time);
+        let batch = match over {
+            true => None,
+            false => queue.next(journal, &unanswered, now),
+        };
+        let Some(batch) = batch else {
+            eprintln!(
+                "{}",
+                match over {
+                    true => "time is up, the next sync goes on from here",
+                    false => "every key was read recently",
+                }
+            );
+            if let Some(out) = scope.site {
+                site::write_around(db, &lists, out).await?;
+            }
             break;
         };
-        let done = run.read(&batch, &network, journal, now).await?;
+        drop((circles, followers));
+        drop(indexes);
+        let mut done = run.read(&batch, &network, journal, now).await?;
         let read = done.iter().filter(|entry| entry.step == batch.step());
         let read: HashSet<PublicKey> = read.map(|entry| entry.key).collect();
         unanswered.extend(batch.keys().iter().filter(|key| !read.contains(key)));
+        // The sweep deletes the relays and the profile of the other keys. One that gets into a
+        // halo later is read again.
+        done.retain(|entry| entry.step != Step::Introduction || queue.keeps(&entry.key));
         report(&batch, &done, &queue, journal, now);
         journal.write(done)?;
     }
@@ -337,6 +379,8 @@ fn report(batch: &Batch, done: &[Entry], queue: &Queue, journal: &Journal, now: 
             let published = found(Step::Works).count();
             format!("{} candidates, {published} published a work", keys.len())
         }
+        Batch::Engagers(keys) => format!("who {} people who engage follow", keys.len()),
+        Batch::Around(keys) => format!("the relays and the profiles of {} people", keys.len()),
     };
     let seconds = Timestamp::now().as_secs().saturating_sub(now.as_secs());
     eprintln!(
@@ -372,13 +416,45 @@ impl Run<'_> {
         match batch {
             Batch::Members(keys) => self.visit(keys, true, network, journal, now).await,
             Batch::Candidates(keys) => self.visit(keys, false, network, journal, now).await,
+            Batch::Engagers(keys) => self.follow_lists(keys, journal, now).await,
+            Batch::Around(keys) => self.introductions(keys, now).await,
         }
+    }
+
+    async fn relay_lists(&self, keys: &[PublicKey]) -> Result<RelayLists> {
+        match self.outbox {
+            true => RelayLists::load(self.db, keys).await,
+            false => Ok(RelayLists::default()),
+        }
+    }
+
+    /// Reads who `keys` are and who they follow.
+    async fn follow_lists(
+        &self,
+        keys: &[PublicKey],
+        journal: &Journal,
+        now: Timestamp,
+    ) -> Result<Vec<Entry>> {
+        let unknown = keys.iter().copied();
+        let unknown = unknown.filter(|key| journal.due(key, Step::Introduction, WEEK, now));
+        let mut done = self
+            .introductions(&unknown.collect::<Vec<_>>(), now)
+            .await?;
+
+        let filters = |keys: &[PublicKey]| latest([Kind::ContactList], keys);
+        if self.ask_all("follow lists", filters(keys)).await? {
+            let lists = self.relay_lists(keys).await?;
+            let plan = Plan::new(&lists.write, keys, self.relays);
+            self.spread("outbox", plan, filters).await?;
+            done.extend(entries(keys, Step::Follows, now));
+        }
+        Ok(done)
     }
 
     async fn introductions(&self, keys: &[PublicKey], now: Timestamp) -> Result<Vec<Entry>> {
         let filters = latest([Kind::Metadata, Kind::RelayList], keys);
         Ok(match self.ask_all("relay lists", filters).await? {
-            true => entries(keys, Step::Relays, now).collect(),
+            true => entries(keys, Step::Introduction, now).collect(),
             false => Vec::new(),
         })
     }
@@ -398,14 +474,11 @@ impl Run<'_> {
             due.copied().collect()
         };
         let mut done = Vec::new();
-        let unknown = due(Step::Relays, WEEK);
+        let unknown = due(Step::Introduction, WEEK);
         if !unknown.is_empty() {
             done = self.introductions(&unknown, now).await?;
         }
-        let lists = match self.outbox {
-            true => RelayLists::load(self.db).await?,
-            false => RelayLists::default(),
-        };
+        let lists = self.relay_lists(keys).await?;
 
         let (history, follows) = match members {
             true => (due(Step::History, MONTH), due(Step::Follows, WEEK)),
@@ -435,7 +508,7 @@ impl Run<'_> {
             .collect();
         let engagement = |authors: &[PublicKey]| {
             let works = authors.iter().filter_map(|key| works.get(key)).flatten();
-            engagement_with(&works.collect::<Vec<_>>(), &heard)
+            engagement_with(&works.collect::<Vec<_>>(), &heard, members)
         };
         if !self.ask_all("engagement", engagement(keys)).await? {
             return Ok(done);
@@ -607,6 +680,7 @@ impl Run<'_> {
             let size = events.len();
             let oldest = events.iter().map(|event| event.created_at).min();
             let mut fresh = 0;
+            let mut kept = Vec::new();
             for mut event in events {
                 if !seen.insert(event.id) {
                     continue;
@@ -617,10 +691,15 @@ impl Run<'_> {
                     self.follows.save(&event)?;
                 } else if reads(&event) {
                     shorten(&mut event);
-                    let stored = self.db.save_event(&event).await;
-                    stored.with_context(|| format!("could not store {}", event.id))?;
+                    kept.push(event);
                 }
             }
+            // The store commits together what it gets together, and a commit is slow.
+            let stored = kept.iter().map(|event| async move {
+                let stored = self.db.save_event(event).await;
+                stored.with_context(|| format!("could not store {}", event.id))
+            });
+            try_join_all(stored).await?;
 
             if !cursor.advance(size, oldest, fresh) || !spent.trim(&mut filter) {
                 break answered;
@@ -664,6 +743,7 @@ impl Run<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::index::ENGAGEMENT;
 
     fn at(seconds: u64) -> Timestamp {
         Timestamp::from_secs(seconds)
@@ -699,12 +779,12 @@ mod tests {
     }
 
     #[test]
-    fn asks_for_the_engagement_of_the_network_only() {
+    fn asks_for_the_engagement_of_everyone_with_the_works_of_the_people_listed_only() {
         let [ann, fan] = std::array::from_fn(|_| Keys::generate().public_key());
         let work = Coordinate::new(Kind::LongFormTextNote, ann).identifier("why");
         let works = Some(BTreeSet::from([work.to_string()]));
 
-        let filters = engagement_with(&[&work], &[fan]);
+        let filters = engagement_with(&[&work], &[fan], false);
         let [notes, zaps] = filters.as_slice() else {
             panic!("{filters:?}");
         };
@@ -713,8 +793,23 @@ mod tests {
         // The wallet service signs the receipts, so nothing but the work can be named.
         assert_eq!(named(zaps, SingleLetterTag::LOWERCASE_A), works);
         assert_eq!(zaps.kinds, Some(BTreeSet::from([Kind::ZapReceipt])));
+
+        let filters = engagement_with(&[&work], &[fan], true);
+        let of_everyone: Vec<&Filter> = filters.iter().filter(|f| f.authors.is_none()).collect();
+        let kinds: BTreeSet<Kind> = of_everyone
+            .iter()
+            .flat_map(|filter| filter.kinds.iter().flatten().copied())
+            .collect();
+        assert_eq!(kinds, ENGAGEMENT.map(|(_, kind, _)| kind).into());
+        for filter in of_everyone {
+            let tag = match filter.kinds == Some(BTreeSet::from([Kind::Comment])) {
+                true => SingleLetterTag::UPPERCASE_A,
+                false => SingleLetterTag::LOWERCASE_A,
+            };
+            assert_eq!(named(filter, tag), works);
+        }
         // Without a work to name, a filter would ask for everything.
-        assert!(engagement_with(&[], &[fan]).is_empty());
+        assert!(engagement_with(&[], &[fan], true).is_empty());
     }
 
     #[test]

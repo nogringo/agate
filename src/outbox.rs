@@ -20,9 +20,9 @@ pub struct RelayLists {
 }
 
 impl RelayLists {
-    pub async fn load(db: &NostrLmdb) -> Result<Self> {
+    pub async fn load(db: &NostrLmdb, keys: &[PublicKey]) -> Result<Self> {
         let mut lists = Self::default();
-        let relay_lists = Filter::new().kind(Kind::RelayList);
+        let relay_lists = Filter::new().kind(Kind::RelayList).authors(keys.to_vec());
         scan(db, relay_lists, |list| lists.add(&list)).await?;
         Ok(lists)
     }

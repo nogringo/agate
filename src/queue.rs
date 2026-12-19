@@ -5,8 +5,9 @@ use anyhow::Result;
 use nostr_lmdb::NostrLmdb;
 use nostr_sdk::prelude::*;
 
+use crate::circles::Circles;
 use crate::exclusions::Exclusions;
-use crate::follows::Follows;
+use crate::follows::Followers;
 use crate::index::{ENGAGEMENT, signed};
 use crate::journal::{DAY, Journal, MONTH, Step, WEEK};
 use crate::list::List;
@@ -17,6 +18,10 @@ use crate::store;
 const KEYS_AT_ONCE: usize = 20;
 /// Most of the keys that the network follows published no work, so more of them fit.
 const FOLLOWED_AT_ONCE: usize = 100;
+/// A follow list weighs about 30 KB, and only these lists are asked for.
+const ENGAGERS_AT_ONCE: usize = 100;
+/// These come 200 per request, and the whole store is looked over after each batch.
+const INTRODUCED_AT_ONCE: usize = 1_000;
 
 /// The keys to read in one go, all for the same reason.
 pub enum Batch {
@@ -24,12 +29,19 @@ pub enum Batch {
     Members(Vec<PublicKey>),
     /// Keys that the network engaged with or follows: only their works.
     Candidates(Vec<PublicKey>),
+    /// Keys outside the network that engage with the works of a list: who they follow.
+    Engagers(Vec<PublicKey>),
+    /// Keys around a list: only their profile and their relays.
+    Around(Vec<PublicKey>),
 }
 
 impl Batch {
     pub fn keys(&self) -> &[PublicKey] {
         match self {
-            Self::Members(keys) | Self::Candidates(keys) => keys,
+            Self::Members(keys)
+            | Self::Candidates(keys)
+            | Self::Engagers(keys)
+            | Self::Around(keys) => keys,
         }
     }
 
@@ -38,6 +50,8 @@ impl Batch {
         match self {
             Self::Members(_) => Step::Activity,
             Self::Candidates(_) => Step::Works,
+            Self::Engagers(_) => Step::Follows,
+            Self::Around(_) => Step::Introduction,
         }
     }
 }
@@ -50,13 +64,18 @@ pub struct Queue {
     pub engaged: BTreeSet<PublicKey>,
     /// The keys that the network follows, and how many of its keys follow each.
     pub followed: BTreeMap<PublicKey, usize>,
+    /// The people who engage with the works of a list without being part of the network.
+    pub engagers: BTreeSet<PublicKey>,
+    /// The people who engage and those in a halo, part of the network or not.
+    pub around: BTreeSet<PublicKey>,
 }
 
 impl Queue {
     pub async fn new(
         db: &NostrLmdb,
-        follows: &Follows,
+        followers: &Followers,
         network: &Network,
+        circles: &Circles<'_>,
         exclusions: &Exclusions,
     ) -> Result<Self> {
         let outside = |key: &PublicKey| !network.contains(key) && !exclusions.keys.contains(key);
@@ -64,23 +83,30 @@ impl Queue {
         let mut engaged = engaged(db, network).await?;
         engaged.retain(outside);
 
-        let mut followed: BTreeMap<PublicKey, usize> = BTreeMap::new();
-        for key in network.keys().filter(|key| network.hears(key)) {
-            for key in follows.of(key)? {
-                *followed.entry(key).or_default() += 1;
-            }
-        }
+        let mut followed = followers.count(|by| network.hears(by), 1);
         followed.retain(|key, _| outside(key) && !engaged.contains(key));
+        let mut engagers = circles.engagers();
+        engagers.retain(outside);
 
         Ok(Self {
             members: network.keys().copied().collect(),
             engaged,
             followed,
+            engagers,
+            around: circles.people(),
         })
+    }
+
+    /// Whether the store keeps who `key` is and where to find it.
+    pub fn keeps(&self, key: &PublicKey) -> bool {
+        [&self.members, &self.engaged, &self.around]
+            .iter()
+            .any(|keys| keys.contains(key))
     }
 
     /// The keys to read next, without those in `skip`. The network comes first, then the
     /// keys closest to a list: those it engaged with, then those that most of it follows.
+    /// Before these last ones come the people around the lists, who are fast to read.
     pub fn next(
         &self,
         journal: &Journal,
@@ -111,6 +137,21 @@ impl Queue {
         .or_else(|| {
             let due = oldest_first(&self.engaged, Step::Works, &engaged);
             take(due, KEYS_AT_ONCE, Batch::Candidates)
+        })
+        .or_else(|| {
+            let unread = |key: &PublicKey| journal.due(key, Step::Follows, WEEK, now);
+            let due = oldest_first(&self.engagers, Step::Follows, &unread);
+            take(due, ENGAGERS_AT_ONCE, Batch::Engagers)
+        })
+        .or_else(|| {
+            let unknown = |key: &PublicKey| journal.due(key, Step::Introduction, MONTH, now);
+            let mut due = oldest_first(&self.around, Step::Introduction, &unknown);
+            // The keys that were never read come first. The sort keeps the order of the others.
+            due.sort_by_key(|key| match journal.last(key, Step::Introduction) {
+                None => (false, Reverse(self.followed.get(key))),
+                Some(_) => (true, Reverse(None)),
+            });
+            take(due, INTRODUCED_AT_ONCE, Batch::Around)
         })
         .or_else(|| {
             let mut due = self.followed_due(journal, now);
@@ -175,6 +216,7 @@ async fn engaged(db: &NostrLmdb, network: &Network) -> Result<BTreeSet<PublicKey
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::follows::Follows;
     use crate::index::{Index, Rules};
     use crate::journal::Entry;
     use crate::sweep::sweep;
@@ -284,14 +326,16 @@ mod tests {
             min_engagers: 2,
         };
         let (indexes, network) = Index::all(&db, &rules).await?;
-        let queue = Queue::new(&db, &follows, &network, &rules.exclusions).await?;
+        let followers = follows.followers();
+        let circles = Circles::new(&db, &indexes, &network, &followers, &rules).await?;
+        let queue = Queue::new(&db, &followers, &network, &circles, &rules.exclusions).await?;
         let members = BTreeSet::from([key(&seed), key(&other_seed), key(&ann)]);
         assert_eq!(queue.members, members);
         assert_eq!(queue.engaged, BTreeSet::from([key(&bob), key(&carl)]));
         let followed = BTreeMap::from([(key(&dora), 2), (key(&mallory), 1)]);
         assert_eq!(queue.followed, followed);
 
-        let deleted = sweep(&db, &indexes, &network, &queue).await?;
+        let deleted = sweep(&db, &indexes, &network, &circles, &queue).await?;
         assert_eq!(deleted, useless.len());
         let left = db.query(Filter::new()).await?;
         let left: BTreeSet<EventId> = left.iter().map(|event| event.id).collect();
@@ -299,8 +343,10 @@ mod tests {
 
         // A key taken out by hand is not read, even when the network points at it.
         rules.exclusions.keys.extend([key(&bob), key(&dora)]);
-        let (_, network) = Index::all(&db, &rules).await?;
-        let queue = Queue::new(&db, &follows, &network, &rules.exclusions).await?;
+        let (indexes, network) = Index::all(&db, &rules).await?;
+        let followers = follows.followers();
+        let circles = Circles::new(&db, &indexes, &network, &followers, &rules).await?;
+        let queue = Queue::new(&db, &followers, &network, &circles, &rules.exclusions).await?;
         assert_eq!(queue.engaged, BTreeSet::from([key(&carl)]));
         assert_eq!(queue.followed, BTreeMap::from([(key(&mallory), 1)]));
 
@@ -316,6 +362,8 @@ mod tests {
             members: BTreeSet::from([ann]),
             engaged: BTreeSet::from([bob]),
             followed: BTreeMap::from([(carl, 1), (dora, 5)]),
+            engagers: BTreeSet::from([dora]),
+            around: BTreeSet::from([ann, dora]),
         };
         let path = std::env::temp_dir().join(format!("agate-test-{ann}.jsonl"));
         let mut journal = Journal::load(&path)?;
@@ -345,6 +393,18 @@ mod tests {
         journal.write(vec![
             read(ann, Step::Activity, 0),
             read(bob, Step::Works, 1),
+        ])?;
+        let engagers = Some((std::mem::discriminant(&Batch::Engagers(vec![])), vec![dora]));
+        assert_eq!(next(&journal, &nobody, day(0)), engagers);
+        journal.write(vec![read(dora, Step::Follows, 0)])?;
+        let around = Some((
+            std::mem::discriminant(&Batch::Around(vec![])),
+            vec![dora, ann],
+        ));
+        assert_eq!(next(&journal, &nobody, day(0)), around);
+        journal.write(vec![
+            read(ann, Step::Introduction, 0),
+            read(dora, Step::Introduction, 0),
         ])?;
         // The one that most keys follow comes first.
         assert_eq!(

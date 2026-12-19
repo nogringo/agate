@@ -4,6 +4,7 @@ use anyhow::Result;
 use nostr_lmdb::NostrLmdb;
 use nostr_sdk::prelude::*;
 
+use crate::circles::{Circles, may_answer};
 use crate::index::{ENGAGEMENT, Index, signed};
 use crate::list::List;
 use crate::network::Network;
@@ -13,11 +14,12 @@ use crate::store::scan;
 const IDS_PER_REQUEST: usize = 500;
 
 /// Deletes what proves nothing. What stays is what the network signed, the works it engaged
-/// with, and who all of these people are.
+/// with, what the people around the lists did with these works, and who all of them are.
 pub async fn sweep(
     db: &NostrLmdb,
     indexes: &[Index],
     network: &Network,
+    circles: &Circles<'_>,
     queue: &Queue,
 ) -> Result<usize> {
     let engaged_with: HashSet<&Coordinate> = indexes
@@ -31,13 +33,12 @@ pub async fn sweep(
 
     let mut useless = Vec::new();
     let people = Filter::new().kinds([Kind::Metadata, Kind::RelayList]);
-    let shown = |key: &PublicKey| network.contains(key) || queue.engaged.contains(key);
     let mut sort = |event: &Event, useful: bool| {
         if !useful {
             useless.push(event.id);
         }
     };
-    scan(db, people, |event| sort(&event, shown(&event.pubkey))).await?;
+    scan(db, people, |event| sort(&event, queue.keeps(&event.pubkey))).await?;
     for list in List::ALL {
         let judge = |event: Event| {
             let work = event.coordinate();
@@ -46,18 +47,19 @@ pub async fn sweep(
         };
         scan(db, Filter::new().kind(list.kind()), judge).await?;
     }
+    let proofs = circles.proofs();
     for (action, kind, [address, _]) in ENGAGEMENT {
         let judge = |event: Event| {
-            let useful = signed(action, &event).is_some_and(|event| {
+            let of_the_network = signed(action, &event).is_some_and(|event| {
                 let works = event.tags.iter().filter(|tag| tag.kind() == address);
                 let works =
                     works.filter_map(|tag| Coordinate::from_kpi_format(tag.content()?).ok());
                 let authors: Vec<PublicKey> = works.map(|work| work.public_key).collect();
                 // No one counts for their own work: maintainers send themselves many patches.
                 let others = authors.is_empty() || authors.iter().any(|key| *key != event.pubkey);
-                others && network.contains(&event.pubkey)
+                network.contains(&event.pubkey) && (others || may_answer(&event, network))
             });
-            sort(&event, useful);
+            sort(&event, of_the_network || proofs.contains(&event.id));
         };
         scan(db, Filter::new().kind(kind), judge).await?;
     }
