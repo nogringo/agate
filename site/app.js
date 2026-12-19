@@ -30,6 +30,7 @@ const RESULTS_SHOWN = 100;
 const NAMES_SHOWN = 5;
 const VOUCHERS_SHOWN = 10;
 const HALOS_NAMED = 3;
+const BANDS_CUT = 24;
 // How much of a key src/site.rs writes to name a follower.
 const KEY_START = 16;
 
@@ -369,6 +370,53 @@ const SORTS = {
     by: (a, b) => !a.person.name - !b.person.name || label(a.person).localeCompare(label(b.person)),
   },
 };
+
+// A band per person, like the slice of a key has one per engager.
+function cut(list) {
+  const top = list.members.filter((made) => made.engagers.length).sort(SORTS.keys.by).slice(0, BANDS_CUT);
+  if (!top.length) return pebble("0");
+  const mostly = ({ counts }) => BAND_ORDER.reduce((best, action) => (counts[action] > counts[best] ? action : best));
+  return slice(
+    top[0].person.pubkey,
+    top.map((made) => ({ weight: Math.sqrt(made.engagers.length), cls: `a${mostly(made)}` })),
+  );
+}
+
+function homeView() {
+  document.title = "Agate";
+  const tile = (list, ...more) =>
+    h(
+      "li",
+      {},
+      h(
+        "a",
+        { class: "cut", href: `#/${list.id}` },
+        cut(list),
+        h("div", {}, h("h2", {}, list.title), h("p", { class: "people" }, list.data ? count(list.members.length, "person", "people") : "No data"), more),
+      ),
+    );
+  return [
+    h(
+      "header",
+      { class: "intro" },
+      h("h1", {}, "Lists of Nostr keys you can trust, with the proof"),
+      h(
+        "p",
+        { class: "lede" },
+        `Agate looks at what spammers do not bother with, like writing a spec or publishing an app. A key gets on a list once ${vouched(LISTS.find((list) => list.data))} that Agate already trusts engaged with its work, and each engagement is a signed event you can read.`,
+      ),
+      h("p", { class: "lede" }, "Relays and apps can download a list to let in the strangers worth hearing from."),
+    ),
+    h("ul", { class: "cuts" }, LISTS.filter((list) => !list.ofTheNetwork).map((list) => tile(list))),
+    h(
+      "ul",
+      { class: "cuts apart" },
+      LISTS.filter((list) => list.ofTheNetwork).map((list) => tile(list, h("p", { class: "why" }, "People Agate already trusts who reported someone. A report alone earns no trust."))),
+    ),
+    h("p", { class: "caption" }, `Each band is a person, up to ${BANDS_CUT} per list, starting outside with those that the most keys engaged with. Its color is what most of these keys did:`),
+    h("ul", { class: "legend" }, ACTIONS.map(({ did }, action) => h("li", { class: `a${action}` }, h("span", { class: "swatch" }), did))),
+  ];
+}
 
 function listView(list) {
   document.title = `${list.title}, Agate`;
@@ -1035,14 +1083,15 @@ function route() {
   if (kind === "key") return { kind, arg, id: `key/${arg}` };
   if (kind === "journal") return { kind, id: kind };
   if (kind === "search" && arg.trim()) return { kind, arg: arg.trim(), id: "search" };
-  const list = LISTS.find((l) => l.id === kind) ?? (kind === "" ? LISTS[0] : null);
+  if (kind === "") return { kind: "home", id: "" };
+  const list = LISTS.find((l) => l.id === kind);
   const ring = list && (arg === "" || arg === "halo" || (!list.ofTheNetwork && arg in LIST_VIEWS));
   return list && ring ? { kind: "list", list, ring: arg, id: arg ? `${list.id}/${arg}` : list.id } : { kind: "lost", id: "lost" };
 }
 
 const scrolls = new Map();
 let current = null;
-let lastList = LISTS[0].id;
+let lastPlace = "";
 
 const LIST_VIEWS = { "": listView, engagers: engagersView, halo: haloView, "engagers-halo": haloView };
 
@@ -1053,7 +1102,7 @@ function render({ typing = false, still = false } = {}) {
   awaited.clear();
   if (!still) files.forEach((data, name) => data === null && files.delete(name));
 
-  if (to.kind === "list") lastList = to.id;
+  if (to.kind === "home" || to.kind === "list") lastPlace = to.id;
   if (to.kind !== "search") input.value = "";
   else if (document.activeElement !== input) input.value = to.arg;
 
@@ -1070,7 +1119,7 @@ function render({ typing = false, still = false } = {}) {
     h("a", { href: "#/journal", "aria-current": to.kind === "journal" ? "page" : null }, "Journal"),
   );
 
-  const views = { list: () => LIST_VIEWS[to.ring](to.list, to.ring), key: () => keyView(to.arg), search: () => searchView(to.arg), journal: journalView, lost };
+  const views = { home: homeView, list: () => LIST_VIEWS[to.ring](to.list, to.ring), key: () => keyView(to.arg), search: () => searchView(to.arg), journal: journalView, lost };
   const content = views[to.kind]();
   view.replaceChildren(...[content].flat(Infinity).filter(Boolean));
   view.className = to.kind;
@@ -1104,7 +1153,7 @@ input.addEventListener("input", () => {
     const searching = current?.kind === "search";
     if (key) go(`#/key/${key}`, false);
     else if (query) go(`#/search/${encodeURIComponent(query)}`, searching);
-    else if (searching) go(`#/${lastList}`, true);
+    else if (searching) go(`#/${lastPlace}`, true);
   }, 120);
 });
 document.getElementById("lookup").addEventListener("submit", (event) => event.preventDefault());

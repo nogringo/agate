@@ -345,6 +345,60 @@ footer p {
   max-width: 44em;
 }
 
+/* Home: a stone per list */
+
+.cuts {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 2rem 1.5rem;
+}
+
+.cuts.apart {
+  grid-template-columns: minmax(0, 1fr);
+  margin-block: 2rem;
+  padding-top: 2rem;
+  border-top: 1px solid var(--line);
+}
+
+.cut {
+  display: block;
+  color: var(--ink);
+  text-decoration: none;
+}
+
+.cut .slice {
+  display: block;
+  flex: none;
+  width: min(14rem, 100%);
+  margin: -0.75rem 0 -0.25rem -1rem;
+}
+
+.apart .cut {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+}
+
+.cut h2 {
+  font-size: var(--step-2);
+  font-stretch: 85%;
+}
+
+.cut:hover h2 {
+  text-decoration: underline;
+  text-decoration-thickness: 2px;
+  text-underline-offset: 0.15em;
+}
+
+.people {
+  color: var(--soft);
+}
+
+.why {
+  max-width: 24em;
+  margin-top: 0.5rem;
+}
+
 /* List tools */
 
 .tools {
@@ -798,7 +852,8 @@ q {
 }
 
 @media (prefers-reduced-motion: no-preference) {
-  .evidence .band {
+  .evidence .band,
+  .cut .band {
     animation: deposit 0.45s both;
   }
 
@@ -868,5 +923,13 @@ q {
 
   .evidence .slice {
     margin-left: -0.75rem;
+  }
+
+  .cuts {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .apart .cut {
+    display: block;
   }
 }
