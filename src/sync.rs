@@ -9,6 +9,7 @@ use futures_util::stream::{self, StreamExt};
 use nostr_lmdb::NostrLmdb;
 use nostr_sdk::prelude::*;
 
+use crate::cases::{Cases, NAMESPACE, Opinion};
 use crate::circles::Circles;
 use crate::directory::Directory;
 use crate::follows::Follows;
@@ -27,6 +28,7 @@ const PAGE_TIMEOUT: Duration = Duration::from_secs(30);
 const LISTED_PAGE_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const COORDINATES_PER_REQUEST: usize = 100;
+const REPORTS_PER_REQUEST: usize = 100;
 /// Bytes. Primal and damus answer nothing to a filter that holds a longer tag value.
 const TAG_VALUE_LIMIT: usize = 255;
 const AUTHORS_PER_REQUEST: usize = 200;
@@ -78,10 +80,12 @@ fn done_by(keys: &[PublicKey]) -> Vec<Filter> {
             SingleLetterTag::LOWERCASE_K,
             named(&[&GIT[..], &[Kind::Comment]].concat()),
         ),
-        // The reports that their author took back (NIP-09). The store drops them.
-        Filter::new()
-            .kind(Kind::EventDeletion)
-            .custom_tags(SingleLetterTag::LOWERCASE_K, named(&[Kind::Reporting])),
+        // The reports and the opinions that their author took back (NIP-09). The store drops
+        // them.
+        Filter::new().kind(Kind::EventDeletion).custom_tags(
+            SingleLetterTag::LOWERCASE_K,
+            named(&[Kind::Reporting, Kind::Label]),
+        ),
     ];
     let engagement = engagement.map(|filter| filter.authors(keys.iter().copied()));
     // A zap receipt is signed by the wallet service. It names the sender in `P`, when it
@@ -142,11 +146,34 @@ fn engagement_with(works: &[&Coordinate], network: &[PublicKey], listed: bool) -
     filters
 }
 
-/// Whether the lists can read the event. Most zaps go to notes: such a receipt is not stored.
+/// What people think of `reports`. The opinions of `network` are asked for on their own, so
+/// that no flood hides them.
+fn opinions_on(reports: &BTreeSet<EventId>, network: &[PublicKey]) -> Vec<Filter> {
+    let labels = Filter::new().kind(Kind::Label);
+    let ours = labels
+        .clone()
+        .custom_tag(SingleLetterTag::UPPERCASE_L, NAMESPACE);
+    let of_network = network.chunks(AUTHORS_PER_REQUEST);
+    let of_network = of_network.map(|keys| ours.clone().authors(keys.iter().copied()));
+    // Each report has a budget. The namespace would have one too, for all of them together.
+    let reports: Vec<EventId> = reports.iter().copied().collect();
+    let of_everyone = reports.chunks(REPORTS_PER_REQUEST);
+    let of_everyone = of_everyone.map(|ids| labels.clone().events(ids.iter().copied()));
+    of_network.chain(of_everyone).collect()
+}
+
+/// Whether Agate can read the event. Most zaps go to notes and most labels are about
+/// something else: these are not stored.
 fn reads(event: &Event) -> bool {
     let kinds = List::ALL.map(List::kind);
-    let works = event.tags.coordinates();
-    event.kind != Kind::ZapReceipt || works.into_iter().any(|work| kinds.contains(&work.kind))
+    match event.kind {
+        Kind::ZapReceipt => {
+            let works = event.tags.coordinates();
+            works.into_iter().any(|work| kinds.contains(&work.kind))
+        }
+        Kind::Label => Opinion::of(event).is_some(),
+        _ => true,
+    }
 }
 
 /// Leaves out the text that the lists do not read, which is most of what there is to store:
@@ -324,19 +351,27 @@ pub async fn run(
 
     // Keys that no relay answered about: they wait for the next sync.
     let mut unanswered = HashSet::new();
+    let mut heard_opinions = false;
     loop {
         let (indexes, network) = Index::all(db, rules).await?;
         let followers = follows.followers();
         let circles = Circles::new(db, &indexes, &network, &followers, rules).await?;
         let queue = Queue::new(db, &followers, &network, &circles, &rules.exclusions).await?;
+        let mut cases = Cases::new(db, &network, &queue, &rules.exclusions).await?;
+        if !heard_opinions {
+            run.opinions(&cases, &network).await?;
+            cases = Cases::new(db, &network, &queue, &rules.exclusions).await?;
+            heard_opinions = true;
+        }
         let lists = site::Lists {
             indexes: &indexes,
             network: &network,
             circles: &circles,
             followers: &followers,
             queue: &queue,
+            cases: &cases,
         };
-        sweep(db, &indexes, &network, &circles, &queue).await?;
+        sweep(db, &indexes, &network, &circles, &queue, &cases).await?;
         follows.sweep(&queue.members.union(&queue.engagers).copied().collect())?;
         journal.follow(&queue.members, Timestamp::now())?;
         if let Some(out) = scope.site {
@@ -427,6 +462,15 @@ impl Run<'_> {
             Batch::Engagers(keys) => self.follow_lists(keys, journal, now).await,
             Batch::Around(keys) => self.introductions(keys, now).await,
         }
+    }
+
+    /// Reads what people think of the reports. An opinion may come at any time about a report
+    /// of any age, so all of them are asked for again.
+    async fn opinions(&self, cases: &Cases, network: &Network) -> Result<bool> {
+        let heard = network.keys().filter(|key| network.hears(key));
+        let heard: Vec<PublicKey> = heard.copied().collect();
+        self.ask_all("opinions", opinions_on(&cases.events(), &heard))
+            .await
     }
 
     async fn relay_lists(&self, keys: &[PublicKey]) -> Result<RelayLists> {
@@ -818,6 +862,28 @@ mod tests {
         }
         // Without a work to name, a filter would ask for everything.
         assert!(engagement_with(&[], &[fan], true).is_empty());
+    }
+
+    #[test]
+    fn asks_for_the_opinions_of_the_network_apart_from_those_of_everyone() {
+        let ann = Keys::generate().public_key();
+        let report = EventId::from_byte_array([7; 32]);
+        let filters = opinions_on(&[report].into(), &[ann]);
+        let [of_network, of_everyone] = filters.as_slice() else {
+            panic!("{filters:?}");
+        };
+        assert_eq!(of_network.authors, Some([ann].into()));
+        assert_eq!(
+            named(of_network, SingleLetterTag::UPPERCASE_L),
+            Some([NAMESPACE.to_owned()].into())
+        );
+        // A second tag would share one budget between all the reports.
+        assert_eq!(of_everyone.generic_tags.len(), 1);
+        assert_eq!(
+            named(of_everyone, SingleLetterTag::LOWERCASE_E),
+            Some([report.to_hex()].into())
+        );
+        assert!(opinions_on(&BTreeSet::new(), &[]).is_empty());
     }
 
     #[test]

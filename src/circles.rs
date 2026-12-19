@@ -231,6 +231,7 @@ pub fn may_answer(event: &Event, network: &Network) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cases::Cases;
     use crate::exclusions::Exclusions;
     use crate::queue::Queue;
     use crate::sweep::sweep;
@@ -373,7 +374,8 @@ mod tests {
             &bob,
         ];
         assert_eq!(queue.around, around.map(key).into());
-        sweep(&db, &indexes, &network, &circles, &queue).await?;
+        let cases = Cases::new(&db, &network, &queue, &rules.exclusions).await?;
+        sweep(&db, &indexes, &network, &circles, &queue, &cases).await?;
         let left = db.query(Filter::new()).await?;
         let left: BTreeSet<EventId> = left.iter().map(|event| event.id).collect();
         assert!(useful.iter().all(|event| left.contains(&event.id)));

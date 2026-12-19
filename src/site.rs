@@ -7,6 +7,7 @@ use nostr_lmdb::NostrLmdb;
 use nostr_sdk::prelude::*;
 use serde::Serialize;
 
+use crate::cases::{Cases, Opinion, Report, Stance};
 use crate::circles::{Answer, Circles, Halo};
 use crate::exclusions::Exclusions;
 use crate::files;
@@ -195,6 +196,58 @@ struct Reply {
     at: u64,
 }
 
+/// The reports that anyone can give an opinion on.
+#[derive(Serialize)]
+struct Moderation<'a> {
+    /// The people reported, those who reported them and those who gave an opinion. The rest
+    /// of the file names a key by its position here.
+    keys: Vec<Person>,
+    cases: Vec<Case<'a>>,
+}
+
+#[derive(Serialize)]
+struct Case<'a> {
+    key: usize,
+    /// Whether the person reported is part of the network, or only around it.
+    inside: bool,
+    reports: Vec<Filed<'a>>,
+}
+
+#[derive(Serialize)]
+struct Filed<'a> {
+    by: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<&'a str>,
+    events: Vec<Signed<'a>>,
+    /// What the network thinks of it, the oldest opinion first.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    opinions: Vec<Voice<'a>>,
+    /// How many keys outside the network hold each opinion. What they wrote is left out:
+    /// anyone could put any text on the website.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    outside: BTreeMap<Stance, usize>,
+}
+
+#[derive(Serialize)]
+struct Signed<'a> {
+    id: EventId,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    text: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    note: Option<EventId>,
+    at: u64,
+}
+
+#[derive(Serialize)]
+struct Voice<'a> {
+    by: usize,
+    stance: Stance,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    text: &'a str,
+    proof: EventId,
+    at: u64,
+}
+
 /// How much someone engaged with the works of the people on a list.
 #[derive(Serialize)]
 struct Engaged {
@@ -277,12 +330,14 @@ pub async fn run(
     let followers = follows.followers();
     let circles = Circles::new(db, &indexes, &network, &followers, rules).await?;
     let queue = Queue::new(db, &followers, &network, &circles, &rules.exclusions).await?;
+    let cases = Cases::new(db, &network, &queue, &rules.exclusions).await?;
     let lists = Lists {
         indexes: &indexes,
         network: &network,
         circles: &circles,
         followers: &followers,
         queue: &queue,
+        cases: &cases,
     };
     write(db, rules, &lists, journal, out).await?;
     write_around(db, &lists, out).await?;
@@ -310,6 +365,11 @@ pub async fn run(
             );
         }
     }
+    eprintln!(
+        "{} reports on {} people to give an opinion on",
+        cases.events().len(),
+        cases.people.len()
+    );
     Ok(())
 }
 
@@ -320,6 +380,7 @@ pub struct Lists<'a> {
     pub circles: &'a Circles<'a>,
     pub followers: &'a Followers,
     pub queue: &'a Queue,
+    pub cases: &'a Cases,
 }
 
 /// Writes the lists and the journal.
@@ -436,6 +497,11 @@ pub async fn write_around(db: &NostrLmdb, lists: &Lists<'_>, out: &Path) -> Resu
     let counted: Vec<Follower> = counted.iter().map(follower).collect();
     put(&out.join("followers.json"), &counted)?;
 
+    put(
+        &out.join("moderation.json"),
+        &moderation(db, network, lists.cases).await?,
+    )?;
+
     std::fs::create_dir_all(out.join("engagers"))?;
     let mut sizes = BTreeMap::new();
     for circle in &circles.lists {
@@ -474,6 +540,68 @@ pub async fn write_around(db: &NostrLmdb, lists: &Lists<'_>, out: &Path) -> Resu
         lists: sizes,
     };
     files::replace(&out.join("around.json"), &serde_json::to_vec(&around)?)
+}
+
+async fn moderation<'a>(
+    db: &NostrLmdb,
+    network: &Network,
+    cases: &'a Cases,
+) -> Result<Moderation<'a>> {
+    let mut people: BTreeSet<PublicKey> = cases.people.keys().copied().collect();
+    for report in cases.people.values().flatten() {
+        people.insert(report.by);
+        people.extend(report.opinions.keys().filter(|key| network.hears(key)));
+    }
+    let mut keys = profiles(db, people).await?;
+    // Only a person reported has a page here, with what they say about themselves.
+    for person in &mut keys {
+        person
+            .about
+            .take_if(|_| !cases.people.contains_key(&person.pubkey));
+    }
+    let positions: HashMap<PublicKey, usize> = keys
+        .iter()
+        .enumerate()
+        .map(|(i, person)| (person.pubkey, i))
+        .collect();
+
+    let filed = |report: &'a Report| {
+        let opinions = report.opinions.iter();
+        let (ours, others): (Vec<_>, Vec<_>) = opinions.partition(|(key, _)| network.hears(key));
+        let voice = |(key, opinion): (&PublicKey, &'a Opinion)| Voice {
+            by: positions[key],
+            stance: opinion.stance,
+            text: &opinion.text,
+            proof: opinion.id,
+            at: opinion.at.as_secs(),
+        };
+        let mut opinions: Vec<Voice> = ours.into_iter().map(voice).collect();
+        opinions.sort_by_key(|voice| voice.at);
+        let mut outside = BTreeMap::new();
+        for (_, opinion) in others {
+            *outside.entry(opinion.stance).or_default() += 1;
+        }
+        let events = report.events.iter().map(|event| Signed {
+            id: event.id,
+            text: &event.text,
+            note: event.note,
+            at: event.at.as_secs(),
+        });
+        Filed {
+            by: positions[&report.by],
+            reason: report.reason.as_deref(),
+            events: events.collect(),
+            opinions,
+            outside,
+        }
+    };
+    let cases = cases.people.iter().map(|(key, reports)| Case {
+        key: positions[key],
+        inside: network.contains(key),
+        reports: reports.iter().map(filed).collect(),
+    });
+    let cases = cases.collect();
+    Ok(Moderation { keys, cases })
 }
 
 /// Writes the keys of a halo in one file to download, and who they are in pages.
@@ -765,6 +893,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::cases::NAMESPACE;
 
     #[tokio::test]
     async fn names_keys_by_position_and_drops_pictures_not_served_over_https() -> Result<()> {
@@ -911,7 +1040,21 @@ mod tests {
         };
         let by_reader = on(&theme, &reader)?;
         let answer = on(&by_reader, &creator)?;
-        for event in [&theme, &on(&theme, &seed)?, &by_reader, &answer] {
+        let reported = Tag::parse(["p", &key(&poster), "spam"])?;
+        let report = EventBuilder::new(Kind::Reporting, "")
+            .tag(reported)
+            .finalize(&seed)?;
+        let opinion = |by: &Keys, says: &str, text: &str| -> Result<Event> {
+            let label = EventBuilder::new(Kind::Label, text)
+                .tag(Tag::parse(["l", says, NAMESPACE])?)
+                .tag(Tag::event(report.id));
+            Ok(label.finalize(by)?)
+        };
+        let by_creator_too = opinion(&creator, "unjustified", "They only disagree")?;
+        let by_reader_too = opinion(&reader, "justified", "Buy my coin")?;
+        let events = [&theme, &on(&theme, &seed)?, &by_reader, &answer];
+        let moderation = [&report, &by_creator_too, &by_reader_too];
+        for event in events.into_iter().chain(moderation) {
             db.save_event(event).await?;
         }
         let following = |by: &Keys, followed: &Keys| {
@@ -975,6 +1118,22 @@ mod tests {
         let creators = followers.find(|by| by["pubkey"] == key(&creator)).unwrap();
         assert_eq!(creators["proof"], by_creator.id.to_hex());
         assert!(!followers.any(|by| by["pubkey"] == key(&listener)));
+
+        // Someone outside the network is counted, and their text is not published.
+        let moderation = read("moderation")?;
+        let case = &moderation["cases"][0];
+        let name = |position: &serde_json::Value| {
+            &moderation["keys"][position.as_u64().unwrap() as usize]["pubkey"]
+        };
+        assert_eq!(*name(&case["key"]), key(&poster));
+        assert_eq!(case["inside"], false);
+        let filed = &case["reports"][0];
+        assert_eq!(*name(&filed["by"]), key(&seed));
+        assert_eq!(filed["outside"], json!({ "justified": 1 }));
+        assert_eq!(filed["opinions"].as_array().unwrap().len(), 1);
+        assert_eq!(*name(&filed["opinions"][0]["by"]), key(&creator));
+        assert_eq!(filed["opinions"][0]["text"], "They only disagree");
+        assert!(!moderation.to_string().contains("Buy my coin"));
 
         // The seed engages too, but it is part of the network.
         let journal = read("journal")?;

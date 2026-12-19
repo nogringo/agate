@@ -3,8 +3,9 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<!-- Names, comments and picture URLs come from strangers on Nostr: nothing inline may run. -->
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; connect-src 'self'; img-src 'self' https:; base-uri 'none'; form-action 'none'">
+<!-- Names, comments and picture URLs come from strangers on Nostr: nothing inline may run.
+     The relays are there for the opinions on reports, and a remote signer names its own. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; connect-src 'self' wss:; img-src 'self' https:; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="no-referrer">
 <meta name="color-scheme" content="light dark">
 <meta name="description" content="Lists of Nostr public keys you can trust, with the signed events that prove each membership.">

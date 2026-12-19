@@ -216,6 +216,7 @@ async fn engaged(db: &NostrLmdb, network: &Network) -> Result<BTreeSet<PublicKey
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cases::Cases;
     use crate::follows::Follows;
     use crate::index::{Index, Rules};
     use crate::journal::Entry;
@@ -335,7 +336,8 @@ mod tests {
         let followed = BTreeMap::from([(key(&dora), 2), (key(&mallory), 1)]);
         assert_eq!(queue.followed, followed);
 
-        let deleted = sweep(&db, &indexes, &network, &circles, &queue).await?;
+        let cases = Cases::new(&db, &network, &queue, &rules.exclusions).await?;
+        let deleted = sweep(&db, &indexes, &network, &circles, &queue, &cases).await?;
         assert_eq!(deleted, useless.len());
         let left = db.query(Filter::new()).await?;
         let left: BTreeSet<EventId> = left.iter().map(|event| event.id).collect();

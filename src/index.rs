@@ -431,7 +431,7 @@ impl Report {
         Self {
             id: event.id,
             created_at: event.created_at,
-            reason: reason(event).chars().take(REASON_CHARS).collect(),
+            reason: reason(event).unwrap_or("report").to_owned(),
         }
     }
 }
@@ -440,14 +440,15 @@ impl Report {
 const REASON_CHARS: usize = 32;
 
 /// The report type, which NIP-56 puts third in the tag of what is reported.
-fn reason(report: &Event) -> &str {
-    report
+pub fn reason(report: &Event) -> Option<&str> {
+    let reason = report
         .tags
         .iter()
         .filter(|tag| ["p", "e", "x"].contains(&tag.kind()))
         .filter_map(|tag| tag.as_slice().get(2))
-        .find(|reason| !reason.is_empty())
-        .map_or("report", String::as_str)
+        .find(|reason| !reason.is_empty())?;
+    let end = reason.char_indices().nth(REASON_CHARS);
+    Some(&reason[..end.map_or(reason.len(), |(end, _)| end)])
 }
 
 /// What the key that engaged signed, when the engagement vouches for the work.

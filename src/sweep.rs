@@ -4,6 +4,7 @@ use anyhow::Result;
 use nostr_lmdb::NostrLmdb;
 use nostr_sdk::prelude::*;
 
+use crate::cases::Cases;
 use crate::circles::{Circles, may_answer};
 use crate::index::{ENGAGEMENT, Index, signed};
 use crate::list::List;
@@ -14,13 +15,15 @@ use crate::store::scan;
 const IDS_PER_REQUEST: usize = 500;
 
 /// Deletes what proves nothing. What stays is what the network signed, the works it engaged
-/// with, what the people around the lists did with these works, and who all of them are.
+/// with, what the people around the lists did with these works, who all of them are, and the
+/// opinions on the reports.
 pub async fn sweep(
     db: &NostrLmdb,
     indexes: &[Index],
     network: &Network,
     circles: &Circles<'_>,
     queue: &Queue,
+    cases: &Cases,
 ) -> Result<usize> {
     let engaged_with: HashSet<&Coordinate> = indexes
         .iter()
@@ -63,6 +66,9 @@ pub async fn sweep(
         };
         scan(db, Filter::new().kind(kind), judge).await?;
     }
+    let opinions = cases.proofs();
+    let judge = |event: Event| sort(&event, opinions.contains(&event.id));
+    scan(db, Filter::new().kind(Kind::Label), judge).await?;
 
     for ids in useless.chunks(IDS_PER_REQUEST) {
         db.delete(Filter::new().ids(ids.iter().copied())).await?;

@@ -1,4 +1,5 @@
 mod authors;
+mod cases;
 mod circles;
 mod directory;
 mod exclusions;

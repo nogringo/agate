@@ -1,5 +1,7 @@
 import { levels, moments } from "./axis.js";
 import { decode, encode } from "./bech32.js";
+import { STANCES, eventById, opinionOn, opinionsOf, publish } from "./opinions.js";
+import { invite, sign, signOut, signedIn, useBunker, useExtension } from "./signer.js";
 import { pebble, slice, svg } from "./slice.js";
 
 const LISTS = [
@@ -34,6 +36,24 @@ const HALOS_NAMED = 3;
 const BANDS_CUT = 24;
 // How much of a key src/site.rs writes to name a follower.
 const KEY_START = 16;
+// EXCERPT_CHARS in src/review.rs.
+const OPINION_CHARS = 280;
+// Same as in src/cases.rs.
+const OUTSIDERS_KEPT = 100;
+const NOTE_CHARS = 1_500;
+// In the order of STANCES.
+const SAYS = ["Yes", "No", "I can't tell"];
+// The report types of NIP-56.
+const REASONS = {
+  spam: ["Spam", "Reported for spam"],
+  nudity: ["Nudity", "Reported for nudity"],
+  malware: ["Malware", "Reported for malware"],
+  profanity: ["Profanity or hate", "Reported for profanity or hate"],
+  illegal: ["Illegal content", "Reported for illegal content"],
+  impersonation: ["Impersonation", "Reported for impersonation"],
+  other: ["Another reason", "Reported for another reason"],
+  none: ["No reason given", "Reported without a reason"],
+};
 const DAY = 86_400;
 
 const view = document.getElementById("view");
@@ -227,8 +247,8 @@ async function load() {
 }
 
 // What the page of a key shows when it is around a list.
-function neighbour(pubkey) {
-  const shard = need(`keys/${pubkey.slice(0, 2)}`, (data) => data, again);
+function neighbour(pubkey, ready = again) {
+  const shard = need(`keys/${pubkey.slice(0, 2)}`, (data) => data, ready);
   const raw = shard?.people.find((key) => key.pubkey === pubkey);
   if (raw) person(raw);
   const engaged = LISTS.filter((list) => raw?.engaged?.[list.id]).map((list) => {
@@ -460,6 +480,7 @@ function listView(list) {
       list.ofTheNetwork
         ? `${count(members.length, "key", "keys")} of the network, a seed or a key on another list, reported someone. The reports that others confirmed are shown, but no one needs a confirmation to be here.`
         : `${count(members.length, "person has", "people have")} ${asked} of the network, from outside their own group, engaging with their work.`,
+      list.ofTheNetwork && [" ", h("a", { href: "#/moderation" }, "Say whether their reports are justified"), "."],
       list.unlisted.length > 0 && ` ${count(list.unlisted.length, "more has", "more have")} too few of them: look a key up to see what it lacks.`,
     ),
   );
@@ -1128,6 +1149,432 @@ function keyView(npub) {
   ];
 }
 
+// What the reader does on the moderation pages. `mine` holds the opinions they signed, by the id
+// of the report, and is `undefined` until it was asked for.
+const desk = { reason: "", where: "", limit: PAGE, drafts: new Map(), open: new Set(), mine: undefined, unread: false };
+
+function opinionsReady() {
+  const pubkey = signedIn();
+  if (!pubkey || desk.mine) return;
+  const mine = (desk.mine = new Map());
+  opinionsOf(pubkey)
+    .then((found) => found.forEach((opinion, report) => mine.has(report) || mine.set(report, opinion)))
+    .catch(() => (desk.unread = true))
+    .then(() => desk.mine === mine && current?.kind === "moderation" && again());
+}
+
+function signedInAgain() {
+  desk.mine = undefined;
+  desk.unread = false;
+  again();
+}
+
+const reasonOf = ({ reason }) => (reason == null ? "none" : reason in REASONS ? reason : "other");
+const involved = (made, report) => [made.person.pubkey, report.by.pubkey].includes(signedIn());
+const answerTo = (report) => report.events.map(({ id }) => desk.mine?.get(id)).find(Boolean);
+const waiting = (made) => made.reports.filter((report) => !answerTo(report) && !involved(made, report));
+const waits = (made) => waiting(made).length > 0;
+
+function shapeCases({ keys, cases }) {
+  const who = keys.map(person);
+  return cases.map((made) => {
+    const reports = made.reports.map((report) => {
+      const opinions = (report.opinions ?? []).map((opinion) => ({ ...opinion, by: who[opinion.by] }));
+      return { ...report, by: who[report.by], opinions, outside: STANCES.map((stance) => report.outside?.[stance] ?? 0) };
+    });
+    return {
+      person: who[made.key],
+      inside: made.inside,
+      reports,
+      latest: Math.max(...reports.map(({ events }) => events.at(-1).at)),
+      heard: Math.min(...reports.map(({ opinions }) => opinions.length)),
+    };
+  });
+}
+
+// Those that wait for an opinion come first, and how many reports someone got has no say in it.
+const queued = (cases) => [...cases].sort((a, b) => waits(b) - waits(a) || a.heard - b.heard || b.latest - a.latest);
+
+function accountBar() {
+  const pubkey = signedIn();
+  if (!pubkey) return null;
+  const who = known(pubkey);
+  const leave = h("button", { class: "copy", type: "button" }, "Sign out");
+  leave.addEventListener("click", () => {
+    signOut();
+    signedInAgain();
+  });
+  return h(
+    "div",
+    { class: "account" },
+    h("a", { class: "by", href: `#/key/${who.npub}` }, avatar(who), identity(who)),
+    leave,
+    !inNetwork(pubkey) && h("p", { class: "caption" }, "This key is outside the network, so its answers are counted apart."),
+    desk.unread && h("p", { class: "caption" }, "Your earlier answers could not be read, so you may see a question again."),
+  );
+}
+
+const inNetwork = (pubkey) => lastRead.has(pubkey) || ofTheNetwork(known(pubkey));
+
+function qrCode(rows) {
+  const path = rows.flatMap((row, y) => row.map((dark, x) => dark && `M${x} ${y}h1v1h-1z`)).filter(Boolean);
+  const code = svg("svg", { viewBox: `0 0 ${rows.length} ${rows.length}`, class: "qr", role: "img", "aria-label": "QR code for a signer app", "shape-rendering": "crispEdges" });
+  code.append(svg("path", { d: path.join("") }));
+  return code;
+}
+
+const approval = (box) => (address) => {
+  if (!/^https:\/\//.test(address)) return;
+  box.replaceChildren("Your signer asks you to approve on ", h("a", { href: address, target: "_blank", rel: "noopener" }, new URL(address).host), ".");
+};
+
+let invitation = null;
+
+function signIn() {
+  const status = h("p", { class: "caption", role: "status" });
+  const attempt = async (button, work) => {
+    button.disabled = true;
+    status.textContent = "Waiting for your signer...";
+    try {
+      await work();
+      invitation?.abort();
+      signedInAgain();
+    } catch (error) {
+      status.textContent = error?.message || String(error);
+      button.disabled = false;
+    }
+  };
+
+  const extension = h("button", { class: "more", type: "button" }, "Browser extension");
+  extension.addEventListener("click", () => attempt(extension, useExtension));
+  const far = h("button", { class: "more", type: "button", "aria-expanded": "false" }, "Remote signer");
+  const panel = h("div", { class: "remote", hidden: true });
+  far.addEventListener("click", async () => {
+    panel.hidden = !panel.hidden;
+    far.setAttribute("aria-expanded", String(!panel.hidden));
+    invitation?.abort();
+    if (panel.hidden) return;
+
+    const address = h("input", { type: "text", placeholder: "bunker://...", "aria-label": "Address of your signer", autocomplete: "off", autocapitalize: "off", spellcheck: "false" });
+    const connect = h("button", { class: "more", type: "submit" }, "Connect");
+    const form = h("form", {}, address, connect);
+    form.addEventListener("submit", (event) => {
+      event.preventDefault();
+      attempt(connect, () => useBunker(address.value.trim(), approval(status)));
+    });
+    const scan = h("div", { class: "scan" }, h("p", { class: "caption" }, "Preparing an address..."));
+    panel.replaceChildren(scan, h("p", {}, "Or paste the address that your signer gives:"), form);
+
+    const waiting = (invitation = new AbortController());
+    try {
+      const { uri, qr, connected } = await invite(waiting.signal);
+      const copy = h("button", { class: "copy", type: "button" }, "Copy the address");
+      copy.addEventListener("click", async () => {
+        await navigator.clipboard.writeText(uri);
+        copy.textContent = "Copied";
+      });
+      scan.replaceChildren(qrCode(qr), h("div", {}, h("p", {}, "Scan this with your signer app, or ", h("a", { href: uri }, "open it on this device"), "."), copy));
+      await connected;
+      signedInAgain();
+    } catch (error) {
+      if (!waiting.signal.aborted) scan.replaceChildren(h("p", { class: "caption" }, `No signer answered: ${error.message}`));
+    }
+  });
+  return h("div", { class: "sign-in" }, h("p", {}, "Sign in to publish it:"), h("div", { class: "ways" }, extension, far), status, panel);
+}
+
+function moderationView() {
+  document.title = "Moderation, Agate";
+  const intro = h("header", { class: "intro" }, h("h1", {}, "Are these reports justified?"));
+  opinionsReady();
+  const cases = need("moderation", shapeCases, again);
+  if (!cases) return [intro, h("p", { class: "notice" }, cases === undefined ? "Loading the reports..." : missing("The reports"))];
+
+  const reports = cases.flatMap((made) => made.reports);
+  intro.append(
+    h(
+      "p",
+      { class: "lede" },
+      `People that Agate trusts signed ${count(reports.length, "report", "reports")} on ${count(cases.length, "person", "people")} of the network or around it. Anyone can say whether a report is justified.`,
+    ),
+    h("p", { class: "lede" }, "Your answer is a public event that you sign. It takes no one off a list."),
+  );
+  if (!cases.length) return [intro, h("p", { class: "notice" }, "There is no report to look at.")];
+
+  const all = queued(cases);
+  const shown = () =>
+    all.filter((made) => (!desk.reason || made.reports.some((report) => reasonOf(report) === desk.reason)) && (!desk.where || made.inside === (desk.where === "inside")));
+  const { rows, status, more, draw } = paged(desk, all, shown, caseRow);
+  const reasons = Object.keys(REASONS).filter((reason) => reports.some((report) => reasonOf(report) === reason));
+  draw();
+  return [
+    intro,
+    accountBar(),
+    h(
+      "div",
+      { class: "tools" },
+      h(
+        "div",
+        { class: "picks" },
+        h("label", {}, "Reported for ", picker(desk, "reason", [["", "any reason"], ...reasons.map((reason) => [reason, REASONS[reason][0].toLowerCase()])], draw)),
+        h("label", {}, "Who ", picker(desk, "where", [["", "anyone"], ["inside", "in the network"], ["around", "around the network"]], draw)),
+      ),
+    ),
+    status,
+    rows,
+    more,
+    h("p", { class: "source" }, h("a", { href: "data/moderation.json", download: true }, "Download the reports and the answers as JSON")),
+  ];
+}
+
+// The picture of someone reported is not loaded: it may be what they were reported for.
+const faceless = ({ pubkey }, size) => avatar({ pubkey }, size);
+
+function caseRow(made) {
+  const { person: who, reports, latest, heard } = made;
+  const reasons = [...new Set(reports.map((report) => REASONS[reasonOf(report)][0]))];
+  const answered = signedIn() && !waits(made);
+  return h(
+    "a",
+    { class: "row result", href: `#/moderation/${who.npub}` },
+    faceless(who),
+    identity(who),
+    h(
+      "span",
+      { class: "note" },
+      `${reasons.join(", ")}. ${count(reports.length, "report", "reports")}, ${reports.length > 1 ? "the last " : ""}on `,
+      day(latest),
+      `. ${answered ? "You answered." : heard ? "" : "Waiting for an answer."}`,
+    ),
+  );
+}
+
+function caseView(npub) {
+  const decoded = decode(npub);
+  if (decoded?.hrp !== "npub" || decoded.hex.length !== 64) return lost();
+  opinionsReady();
+  const back = h("p", { class: "back" }, h("a", { href: "#/moderation" }, "All the reports"));
+  const cases = need("moderation", shapeCases, again);
+  if (!cases) return [back, h("p", { class: "notice" }, cases === undefined ? "Loading the reports..." : missing("The reports"))];
+  const made = cases.find(({ person: who }) => who.pubkey === decoded.hex);
+  if (!made) return [back, h("p", { class: "notice" }, "No one that Agate trusts reported this key, or the key is not around the network. ", h("a", { href: `#/key/${npub}` }, "See what Agate knows about it"), ".")];
+
+  const who = made.person;
+  document.title = `Reports on ${label(who)}, Agate`;
+  const standing = h("p", { class: "verdict" });
+  const stand = () => (standing.textContent = verdict(who, neighbour(who.pubkey, stand)));
+  stand();
+  const next = queued(cases).find((other) => other !== made && waits(other));
+  return [
+    back,
+    h(
+      "header",
+      { class: "profile" },
+      faceless(who, "big"),
+      h(
+        "div",
+        {},
+        h("h1", {}, label(who)),
+        who.nip05 && h("p", { class: "handle" }, who.nip05),
+        who.about && h("p", { class: "about" }, who.about),
+        h("p", { class: "keyline" }, h("code", {}, who.npub), h("a", { href: `#/key/${who.npub}` }, "See their picture and what Agate knows about them")),
+        standing,
+      ),
+    ),
+    accountBar(),
+    reportsOn(made),
+    next && h("p", { class: "next" }, h("a", { href: `#/moderation/${next.person.npub}` }, `Next: ${label(next.person)}`)),
+  ];
+}
+
+function reportsOn(made) {
+  const answered = [];
+  // An answer can be about several reports, and it changes how many wait for one.
+  const redraw = () => answered.forEach((draw) => draw());
+  return [...made.reports].reverse().map((report) => {
+    const answer = h("div", { class: "answer" });
+    const draw = () => {
+      const opinion = answerTo(report);
+      const asking = !involved(made, report) && (!opinion || desk.open.has(report));
+      answer.replaceChildren(...[asking ? question(made, report, opinion, redraw) : answers(made, report, opinion, draw)].flat(Infinity).filter(Boolean));
+    };
+    answered.push(draw);
+    draw();
+    return h("section", { class: "membership" }, filed(made, report), answer);
+  });
+}
+
+const reportedFor = ({ reason }) => (reason && !(reason in REASONS) ? `Reported for "${reason}"` : REASONS[reason ?? "none"][1]);
+
+function filed(made, report) {
+  const { by, events } = report;
+  const once = events.length === 1;
+  const byline = h("a", { class: "by", href: `#/key/${by.npub}` }, avatar(by), identity(by));
+  const line = ({ id, at, text, note }) => [
+    !once && h("p", { class: "filed" }, proofLink(id, at)),
+    text && h("p", { class: "said" }, h("q", {}, text)),
+    note && reportedNote(note, made.person),
+  ];
+  const latest = [...events].reverse();
+  const shown = h("div", {}, latest.slice(0, ACTS_SHOWN).flatMap(line));
+  const rest = events.length > ACTS_SHOWN && h("button", { class: "more", type: "button" }, `Show ${fmt(events.length - ACTS_SHOWN)} more`);
+  if (rest) {
+    rest.addEventListener("click", () => {
+      shown.append(...latest.slice(ACTS_SHOWN).flatMap(line).filter(Boolean));
+      rest.remove();
+    });
+  }
+  return [
+    h("h2", {}, reportedFor(report), !once && `, ${fmt(events.length)} times`),
+    h("div", { class: "follower" }, byline, once && proofLink(events[0].id, events[0].at)),
+    shown,
+    rest,
+    !events.some(({ note }) => note) && h("p", { class: "caption" }, "This is about the person as a whole, not about a note."),
+  ].filter(Boolean);
+}
+
+function reportedNote(id, reported) {
+  const box = h("div", { class: "quoted" });
+  const away = () => h("a", { href: `${VIEWER}/${encode("note", id)}`, rel: "noopener" }, "Open on njump");
+  const show = h("button", { class: "more", type: "button" }, "Show the note it is about");
+  show.addEventListener("click", async () => {
+    show.disabled = true;
+    show.textContent = "Looking for the note...";
+    const event = await eventById(id);
+    if (!event) {
+      box.replaceChildren(h("p", { class: "caption" }, "The relays that Agate asks do not have this note: it may have been deleted. ", away()));
+      return;
+    }
+    const text = event.kind === 4 ? "" : event.content.trim();
+    const author = known(event.pubkey);
+    box.replaceChildren(
+      ...[
+        text ? h("blockquote", {}, text.length > NOTE_CHARS ? `${text.slice(0, NOTE_CHARS)}...` : text) : h("p", {}, event.kind === 4 ? "This is an encrypted message, which no one else can read." : "There is no text in it."),
+        event.pubkey !== reported.pubkey && h("p", {}, "It was written by ", h("a", { href: `#/key/${author.npub}` }, label(author)), ", not by the person reported."),
+        h("p", { class: "caption" }, "Written on ", day(event.created_at), ". Pictures and videos are not loaded here. ", away()),
+      ].filter(Boolean),
+    );
+  });
+  box.append(show);
+  return box;
+}
+
+function question(made, report, opinion, redraw) {
+  const { opinions, outside } = report;
+  const { id } = report.events[0];
+  if (!desk.drafts.has(report)) desk.drafts.set(report, { stance: opinion?.stance, text: opinion?.text ?? "", all: false });
+  const draft = desk.drafts.get(report);
+  const alike = waiting(made).filter((other) => other !== report && other.reason === report.reason);
+
+  const rest = h("div", { class: "publish", hidden: !draft.stance });
+  const choices = STANCES.map((stance, i) => {
+    const radio = h("input", { type: "radio", id: `${stance}-${id}`, name: id, value: stance, checked: draft.stance === stance });
+    radio.addEventListener("change", () => {
+      draft.stance = stance;
+      rest.hidden = false;
+    });
+    return h("label", { class: `chip s${i}` }, radio, h("span", { class: "swatch" }), SAYS[i]);
+  });
+
+  const why = h("textarea", { id: `why-${id}`, rows: "2", maxlength: String(OPINION_CHARS) });
+  why.value = draft.text;
+  why.addEventListener("input", () => (draft.text = why.value));
+  rest.append(h("label", { class: "because" }, "Why? You can leave this empty.", why));
+  if (alike.length) {
+    const all = h("input", { type: "checkbox", id: `all-${id}`, checked: draft.all });
+    all.addEventListener("change", () => (draft.all = all.checked));
+    const others = `the ${count(alike.length, "other report", "other reports")}`;
+    rest.append(h("label", { class: "alike" }, all, ` Say the same of ${others} on them ${report.reason == null ? "that give no reason" : "for the same reason"}`));
+  }
+  if (signedIn()) {
+    const status = h("p", { class: "caption", role: "status" }, "Everyone can read your answer, the person reported too.");
+    const send = h("button", { class: "more", type: "button" }, "Sign and publish");
+    send.addEventListener("click", async () => {
+      const stance = draft.stance;
+      const text = draft.text.trim();
+      const judged = draft.all ? [report, ...alike] : [report];
+      const ids = judged.flatMap(({ events }) => events.map((event) => event.id));
+      send.disabled = true;
+      status.textContent = "Waiting for your signer...";
+      try {
+        const event = await sign(opinionOn(ids, stance, text, opinion?.at), approval(status));
+        status.textContent = "Publishing...";
+        await publish(event);
+        for (const reported of ids) desk.mine.set(reported, { stance, text, at: event.created_at, proof: event.id });
+        for (const done of judged) desk.drafts.delete(done);
+        desk.open.delete(report);
+        redraw();
+        document.getElementById(`answer-${id}`).focus({ preventScroll: true });
+      } catch (error) {
+        status.textContent = error?.message || String(error);
+        send.disabled = false;
+      }
+    });
+    rest.append(send, status);
+  } else {
+    rest.append(signIn());
+  }
+
+  const heard = opinions.length + outside.reduce((a, b) => a + b, 0);
+  return [
+    h("fieldset", {}, h("legend", {}, "Is this report justified?"), h("div", { class: "chips" }, choices)),
+    rest,
+    h("p", { class: "caption" }, heard && !opinion ? `${count(heard, "person", "people")} answered. You see what they said once you did.` : !opinion && "No one answered yet."),
+  ];
+}
+
+const stanceCount = (counts) => sentence(SAYS.map((says, i) => counts[i] && `${fmt(counts[i])} ${["yes", "no", "can't tell"][i]}`).filter(Boolean));
+
+function answers(made, report, opinion, draw) {
+  const me = signedIn();
+  const others = report.opinions.filter(({ by }) => by.pubkey !== me);
+  const counts = STANCES.map((stance) => others.filter((other) => other.stance === stance).length);
+  // Agate counted the reader too, unless the answer is newer than what it read.
+  const mine = opinion && !inNetwork(me) && opinion.at < (around?.generated_at ?? 0) ? STANCES.indexOf(opinion.stance) : -1;
+  const strangers = report.outside.map((n, i) => (i === mine ? Math.max(0, n - 1) : n));
+  const apart = strangers.reduce((a, b) => a + b, 0);
+
+  const change = h("button", { class: "copy", type: "button" }, "Change it");
+  change.addEventListener("click", () => {
+    desk.open.add(report);
+    draw();
+  });
+  const line = ({ by, stance, text, proof, at }) =>
+    h(
+      "li",
+      { class: "engager" },
+      h("a", { class: "by", href: `#/key/${by.npub}` }, avatar(by), identity(by)),
+      h(
+        "ul",
+        { class: "acts" },
+        h(
+          "li",
+          { class: `act s${STANCES.indexOf(stance)}` },
+          h("span", { class: "swatch" }),
+          h("span", { class: "what" }, h("span", { class: "did" }, SAYS[STANCES.indexOf(stance)]), text && [" ", h("q", {}, text)]),
+          proofLink(proof, at),
+        ),
+      ),
+    );
+  return [
+    opinion
+      ? h("p", { class: "sum", id: `answer-${report.events[0].id}`, tabindex: "-1" }, `Your answer: ${SAYS[STANCES.indexOf(opinion.stance)]}. `, change)
+      : h("p", { class: "caption" }, made.person.pubkey === me ? "This report is about you, so it is for others to judge." : "You signed this report, so it is for others to judge."),
+    others.length > 0 && [
+      h("h3", {}, "What the network says"),
+      strip(counts, 0, 0, stanceCount(counts), "s"),
+      h("ol", { class: "engagers" }, others.map(line)),
+    ],
+    h(
+      "p",
+      { class: "caption" },
+      !others.length && "No one else in the network answered yet. ",
+      apart > 0 && `Outside the network: ${stanceCount(strangers)}. One person can hold many keys, so these are counted apart${apart >= OUTSIDERS_KEPT - 1 ? `, up to ${OUTSIDERS_KEPT}` : ""}. `,
+      around && ["Read on ", day(around.generated_at, times), "."],
+    ),
+  ];
+}
+
 function asKey(text) {
   const bare = text.replace(/^nostr:/, "");
   if (/^[0-9a-f]{64}$/i.test(bare)) return encode("npub", bare.toLowerCase());
@@ -1195,6 +1642,7 @@ function route() {
   const arg = decodeURIComponent(rest.join("/"));
   if (kind === "key") return { kind, arg, id: `key/${arg}` };
   if (kind === "journal") return { kind, id: kind };
+  if (kind === "moderation") return { kind, arg, id: arg ? `${kind}/${arg}` : kind };
   if (kind === "search" && arg.trim()) return { kind, arg: arg.trim(), id: "search" };
   if (kind === "") return { kind: "home", id: "" };
   const list = LISTS.find((l) => l.id === kind);
@@ -1215,7 +1663,7 @@ function render({ typing = false, still = false } = {}) {
   awaited.clear();
   if (!still) files.forEach((data, name) => data === null && files.delete(name));
 
-  if (to.kind === "home" || to.kind === "list") lastPlace = to.id;
+  if (to.kind === "home" || to.kind === "list" || to.id === "moderation") lastPlace = to.id;
   if (to.kind !== "search") input.value = "";
   else if (document.activeElement !== input) input.value = to.arg;
 
@@ -1229,23 +1677,33 @@ function render({ typing = false, still = false } = {}) {
         h("span", { class: "n" }, fmt(list.members.length)),
       ),
     ),
+    h("a", { href: "#/moderation", "aria-current": to.kind === "moderation" ? "page" : null }, "Moderation"),
     h("a", { href: "#/journal", "aria-current": to.kind === "journal" ? "page" : null }, "Journal"),
   );
 
-  const views = { home: homeView, list: () => LIST_VIEWS[to.ring](to.list, to.ring), key: () => keyView(to.arg), search: () => searchView(to.arg), journal: journalView, lost };
+  const views = { home: homeView, list: () => LIST_VIEWS[to.ring](to.list, to.ring), key: () => keyView(to.arg), search: () => searchView(to.arg), moderation: () => (to.arg ? caseView(to.arg) : moderationView()), journal: journalView, lost };
+  const writing = still && view.contains(document.activeElement) ? document.activeElement : null;
   const content = views[to.kind]();
   view.replaceChildren(...[content].flat(Infinity).filter(Boolean));
   view.className = to.kind;
 
   if (still) {
     current = to;
+    if (writing?.id) resume(writing);
     return;
   }
   // Coming back from a key to its list lands where the reader left it.
-  const back = to.kind === "list" && from?.kind === "key";
+  const back = (to.kind === "list" && from?.kind === "key") || (to.id === "moderation" && from?.kind === "moderation");
   scrollTo({ top: back ? (scrolls.get(to.id) ?? 0) : 0, behavior: "instant" });
   if (from && !typing) view.focus({ preventScroll: true });
   current = to;
+}
+
+// The page was drawn again under the reader: their cursor goes back where it was.
+function resume({ id, selectionStart, selectionEnd }) {
+  const field = document.getElementById(id);
+  field?.focus({ preventScroll: true });
+  if (selectionStart != null) field?.setSelectionRange(selectionStart, selectionEnd);
 }
 
 function go(hash, replace) {

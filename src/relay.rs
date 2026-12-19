@@ -273,6 +273,7 @@ mod tests {
     use tokio::net::TcpStream;
 
     use super::*;
+    use crate::cases::Cases;
     use crate::circles::Circles;
     use crate::exclusions::Exclusions;
     use crate::follows::Follows;
@@ -357,12 +358,14 @@ mod tests {
         let followers = follows.followers();
         let circles = Circles::new(&db, &indexes, &network, &followers, &rules).await?;
         let queue = Queue::new(&db, &followers, &network, &circles, &rules.exclusions).await?;
+        let cases = Cases::new(&db, &network, &queue, &rules.exclusions).await?;
         let lists = Lists {
             indexes: &indexes,
             network: &network,
             circles: &circles,
             followers: &followers,
             queue: &queue,
+            cases: &cases,
         };
         let directory = Directory::new(&db, &lists).await?;
         directory.save(&path)?;

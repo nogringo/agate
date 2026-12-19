@@ -151,6 +151,9 @@ code {
 .n0 { --hue: color-mix(in oklab, var(--soft) 55%, var(--stone)); }
 .n1 { --hue: color-mix(in oklab, var(--soft) 30%, var(--stone)); }
 .n2 { --hue: color-mix(in oklab, var(--soft) 42%, var(--stone)); }
+.s0 { --hue: var(--reaction); }
+.s1 { --hue: var(--comment); }
+.s2 { --hue: color-mix(in oklab, var(--soft) 45%, var(--stone)); }
 
 .rind { fill: var(--rind); }
 .hollow { fill: var(--stone); }
@@ -261,6 +264,8 @@ code {
 }
 
 #q,
+.remote input,
+textarea,
 select,
 .chip,
 .more,
@@ -998,6 +1003,191 @@ q {
 .stamp {
   color: var(--soft);
   font-size: var(--step--1);
+}
+
+/* Moderation: the reports on a person, and what people think of them */
+
+.account {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 1rem;
+  margin-bottom: 1.5rem;
+}
+
+.account .caption {
+  flex-basis: 100%;
+  margin-top: 0;
+}
+
+.said,
+.quoted {
+  max-width: 40rem;
+  margin-top: 0.9rem;
+  overflow-wrap: anywhere;
+}
+
+blockquote {
+  max-height: 20rem;
+  margin: 0;
+  padding: 0.25rem 0 0.25rem 1rem;
+  border-left: 3px solid var(--line);
+  overflow: auto;
+  white-space: pre-wrap;
+}
+
+blockquote + p {
+  margin-top: 0.9rem;
+}
+
+.membership > .follower {
+  max-width: 40rem;
+  margin-top: 0.5rem;
+  padding-inline: 0;
+  border-bottom: 0;
+}
+
+.back {
+  margin-bottom: 1.25rem;
+}
+
+.answer {
+  max-width: 40rem;
+  margin-top: 1.75rem;
+}
+
+.answer > .strip-track {
+  margin-bottom: 0.5rem;
+}
+
+fieldset {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+legend {
+  margin-bottom: 0.75rem;
+  padding: 0;
+  font-size: var(--step-2);
+  font-weight: 650;
+  font-stretch: 85%;
+  line-height: 1.2;
+}
+
+fieldset .chip {
+  padding: 0.45rem 1rem;
+}
+
+.chip input {
+  position: absolute;
+  opacity: 0;
+}
+
+.chip:has(input:checked) {
+  border-color: var(--ink);
+  background: var(--ink);
+  color: var(--stone);
+}
+
+.chip:has(input:focus-visible) {
+  outline: 2px solid var(--link);
+  outline-offset: 2px;
+}
+
+.because {
+  display: block;
+  margin-top: 1.25rem;
+}
+
+.alike {
+  display: block;
+  margin-top: 1rem;
+  accent-color: var(--ink);
+}
+
+.filed {
+  margin-top: 1.25rem;
+}
+
+textarea {
+  display: block;
+  width: 100%;
+  margin-top: 0.4rem;
+  padding: 0.5rem 0.75rem;
+  resize: vertical;
+}
+
+.more:disabled {
+  color: var(--soft);
+  cursor: default;
+}
+
+.sign-in {
+  margin-top: 1.25rem;
+}
+
+.ways {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 0.75rem;
+}
+
+.ways .more {
+  margin-top: 0.5rem;
+}
+
+.remote {
+  margin-top: 1rem;
+}
+
+.remote form {
+  display: flex;
+  gap: 0.75rem;
+  margin-top: 0.4rem;
+}
+
+.remote input {
+  flex: 1;
+  min-width: 0;
+  padding: 0.4rem 0.75rem;
+}
+
+.remote .more {
+  margin-top: 0;
+}
+
+.scan {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 1rem 1.5rem;
+  margin-bottom: 1.25rem;
+}
+
+.scan > div {
+  flex: 1 1 14rem;
+}
+
+.scan .copy {
+  margin-top: 0.6rem;
+}
+
+/* A camera reads dark on light, whatever the theme. */
+.qr {
+  width: 14rem;
+  padding: 0.75rem;
+  background: #fff;
+  fill: #000;
+}
+
+.next {
+  margin-top: 3rem;
+  padding-top: 1.5rem;
+  border-top: 1px solid var(--line);
+  font-size: var(--step-1);
+  font-weight: 600;
 }
 
 .given .rows {

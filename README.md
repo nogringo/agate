@@ -36,6 +36,28 @@ A key that is taken out leaves every list, with every key that needed it to get 
 
 The exclusions are published with the seeds, so anyone can still build the lists again and check them.
 
+## Opinions on reports
+
+A report can be wrong, so anyone can say whether it is justified, on the Moderation page of the website. An opinion takes no one off a list: that stays a decision made by hand, and the opinions are there to help it. They cover the reports of the network on the people that Agate knows: the network itself, the people who engage and those in a halo. There is nothing to decide about the other keys, which are on no list.
+
+An opinion is a label (NIP-32, `kind:1985`), so any client can sign one:
+
+```json
+{
+  "kind": 1985,
+  "tags": [
+    ["L", "ovh.uid.agate.report"],
+    ["l", "unjustified", "ovh.uid.agate.report"],
+    ["e", "<id of the report>", "wss://agate.uid.ovh"]
+  ],
+  "content": "They only disagree."
+}
+```
+
+The label is `justified`, `unjustified` or `unsure`, and the content says why, or nothing. It can name several reports. The last opinion of a key on a report replaces the ones before, and no one judges a report that they signed or that is about them. What a key reported several times for the same reason is one report, and an opinion on one of its events is about all of it.
+
+The opinions of the network are shown with their names. Those of the other keys are only counted, apart, since one person can hold many keys.
+
 ## Using a list
 
 A list is small, so an app can download it and look keys up on its own side. A key is either on a list or unknown, and unknown is not a no: each app decides, for example a push server stays quiet and a comment shows collapsed.
@@ -76,17 +98,19 @@ It takes the keys in this order:
 4. Everyone else around the lists, every month, the most followed first: their profile (`kind:0`) and their relays.
 5. The keys that the network follows, the most followed first: every week for those who published a work, every month for the others. Being followed gets a key read, and into a halo. It never counts for a list of works.
 
-What a key of the network signed is its works: articles (`kind:30023`), specs (`kind:30817`), themes (`kind:36767`), git repositories (`kind:30617`), wiki articles (`kind:30818`) and apps (`kind:32267`). Its reports (`kind:1984`), and the deletions (`kind:5`) of those it took back. And what it did with the works of others: NIP-22 comments, reactions that carry a `k` tag, the issues, patches and pull requests it sent to a repository (NIP-34), and the zaps it sent. A zap receipt is signed by the wallet service, so it is asked for by the `P` tag that names the sender, and it counts for the key that signed the zap request inside. It also asks for what a key of the network answered to the people who engage: comments on their issues and patches, and reactions to these or to their comments. Of the keys outside the network, `sync` only asks for the works, and for the follow list of those who engage.
+What a key of the network signed is its works: articles (`kind:30023`), specs (`kind:30817`), themes (`kind:36767`), git repositories (`kind:30617`), wiki articles (`kind:30818`) and apps (`kind:32267`). Its reports (`kind:1984`), its opinions on reports (`kind:1985`), and the deletions (`kind:5`) of those it took back. And what it did with the works of others: NIP-22 comments, reactions that carry a `k` tag, the issues, patches and pull requests it sent to a repository (NIP-34), and the zaps it sent. A zap receipt is signed by the wallet service, so it is asked for by the `P` tag that names the sender, and it counts for the key that signed the zap request inside. It also asks for what a key of the network answered to the people who engage: comments on their issues and patches, and reactions to these or to their comments. Of the keys outside the network, `sync` only asks for the works, and for the follow list of those who engage.
 
 Nothing sets a `kind:1` reply or a reaction without a `k` tag apart from the rest of what a key wrote, so `sync` asks for them by work. Zap receipts that do not name their sender are asked for by work too. For the works of a key of the network, it then asks for the engagement of everyone: that is how the people who engage are found. The engagement of the network is asked for on its own first, so a flood cannot hide it.
 
 Each key and each work brings back at most 2,000 events per request: past that, the request goes on without it. A flood only costs the key or the work that it is about.
 
+Each `sync` starts by asking the `--relay` relays for the opinions on the reports, those of the network on their own first. The website publishes them to the two relays that `sync` asks by default: with other ones, change them in `site/opinions.js` too.
+
 `sync` asks a few relays about every key, `--relay` to choose them, then follows the outbox model (NIP-65): it asks the write relays of a key for what it signed, and its read relays for what the network did with its works. The relays shared by the most keys are asked first, and a key is left alone once three of its relays answered. `--no-outbox` keeps to the first relays.
 
 A relay that refuses a request, goes silent or drops the connection is named in the output, and a `--relay` relay is left alone after three failed requests. A key that none of the `--relay` relays answered about waits for the next `sync`. `sync` ends with an error when all of these relays are left alone, or when the store cannot take an event. Only one `sync` runs on a store at a time.
 
-The store only holds what proves something: what the network signed, the works it engaged with, what the people who engage did with the works of the network, and the profile and the relay list of everyone on a list or around one. An engagement that a single key of the network answered stays too, since a second answer may come. The rest is deleted after each batch of keys. The text of a work or of a patch is not stored, only its tags and its id, so ask a relay for the event to read it or to check its signature.
+The store only holds what proves something: what the network signed, the works it engaged with, what the people who engage did with the works of the network, and the profile and the relay list of everyone on a list or around one. An engagement that a single key of the network answered stays too, since a second answer may come. So do the opinions on the reports, the first 100 of the keys outside the network for each. The rest is deleted after each batch of keys. The text of a work or of a patch is not stored, only its tags and its id, so ask a relay for the event to read it or to check its signature.
 
 The journal is `journal.jsonl`, next to the store: one line per key and per thing read about it, with the time. It also says when a key joined the network or left it. The visits older than a month that a later one replaced are dropped. The follow lists of the network and of the people who engage are next to it, one file per key. To read everything again, delete the folder of the store.
 
@@ -114,13 +138,17 @@ npub1... reports # stays listed, but reports people who did nothing wrong
 
 A git developer is someone who announced a repository that others work with: the people who only send patches are with the people who engage with repositories. An app is a software application event (`kind:32267`), not a NIP-89 handler (`kind:31990`): most of those announce a DVM or a short-lived service.
 
-Gaps remain. The people who only read count for no one, which leaves out the authors that only they engaged with. A follow costs less than an engagement: a member who follows back everyone who follows them gives each of these keys half of what a halo asks for, and `engagement` in the exclusions is the way to stop it. The halo of the people who engage costs even less: two accounts that each comment on a work, and that two keys of the network follow back, can put any key in it. It says that people who take part in a subject know this key, and no more. Someone who engages and that no one follows or answers stays unknown, as a newcomer does until a second key of the network notices them. Nothing checks what a key of the network reports: a single report, fair or not, makes it a reporter until it is taken off by hand. Any engagement but a `-` reaction counts, a comment that calls the work spam included, and so does an answer to someone else in the comments under a work. An engagement that was deleted still counts, since `sync` only downloads the deletions of reports, and only those that say so in a `k` tag.
+Gaps remain. The people who only read count for no one, which leaves out the authors that only they engaged with. A follow costs less than an engagement: a member who follows back everyone who follows them gives each of these keys half of what a halo asks for, and `engagement` in the exclusions is the way to stop it. The halo of the people who engage costs even less: two accounts that each comment on a work, and that two keys of the network follow back, can put any key in it. It says that people who take part in a subject know this key, and no more. Someone who engages and that no one follows or answers stays unknown, as a newcomer does until a second key of the network notices them. Nothing checks what a key of the network reports: a single report, fair or not, makes it a reporter until it is taken off by hand. Any engagement but a `-` reaction counts, a comment that calls the work spam included, and so does an answer to someone else in the comments under a work. An engagement that was deleted still counts, since `sync` only downloads the deletions of reports and of opinions, and only those that say so in a `k` tag. An opinion that someone outside the network deleted still counts too.
 
 Reading a few keys at a time has gaps of its own. A key that the network neither engaged with nor follows is never read. And a `kind:1` reply does not say that it is about a work, so it counts from the next visit to the author, which can take a month for a followed key that had published nothing. An engagement from outside the network that names a work by its event id alone is not found, nor is the reaction of a key of the network to a `kind:1` reply, unless it names the work too.
 
 ## Website
 
-`site/` is a static page to explore the lists: who is on each one, who engaged with their work, and a link to every event that proves it. It opens on what Agate is and the lists, each drawn as a slice of agate with a band per person. It also counts the keys of the network and those around it, each key once, and the engagements that prove the lists. Paste a key in its search box to see which lists it is on. A key that is on none, but that a key of the network engaged with, shows the same proofs and what it lacks: how many independent keys it has, and how many the list asks for. A key that only keys from outside the network engaged with stays unknown, since anyone can sign such engagement in any amount. The journal draws how the network grew since the first sync, shows what was read lately and who joined, and the page of a key of the network says when it was last read. The other keys are only counted there: next to a name, "read and not listed" would look like a verdict. The page of a list has more tabs: its halo, and for a list of works, the people who engage and their halo. The page of a key shows which halos it is in, and who follows it or answered it, with the proofs. The foot of the page names the seeds and the exclusions. The `site` command writes the data the page reads into `site/data`. `sync --site site/data` does so too: the lists after each batch of keys, and the people around them once, at the end.
+`site/` is a static page to explore the lists: who is on each one, who engaged with their work, and a link to every event that proves it. It opens on what Agate is and the lists, each drawn as a slice of agate with a band per person. It also counts the keys of the network and those around it, each key once, and the engagements that prove the lists. Paste a key in its search box to see which lists it is on. A key that is on none, but that a key of the network engaged with, shows the same proofs and what it lacks: how many independent keys it has, and how many the list asks for. A key that only keys from outside the network engaged with stays unknown, since anyone can sign such engagement in any amount. The journal draws how the network grew since the first sync, shows what was read lately and who joined, and the page of a key of the network says when it was last read. The other keys are only counted there: next to a name, "read and not listed" would look like a verdict. The page of a list has more tabs: its halo, and for a list of works, the people who engage and their halo. The page of a key shows which halos it is in, and who follows it or answered it, with the proofs. The foot of the page names the seeds and the exclusions.
+
+The Moderation page asks whether each report is justified. Those that fewest keys of the network answered come first, and how many reports someone got does not count. The answers of others show once you gave yours, so that no one copies the first one, but they are public events and `moderation.json` holds them. A note that a report is about only shows when you ask for it, without its pictures, and the picture of the person reported is not loaded there either. To answer, sign in with a browser extension (NIP-07) or a remote signer (NIP-46): the page never sees your key.
+
+The `site` command writes the data the page reads into `site/data`. `sync --site site/data` does so too: the lists after each batch of keys, and the people around them once, at the end.
 
 ```sh
 cargo run --release -- site
