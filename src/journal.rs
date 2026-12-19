@@ -138,6 +138,30 @@ impl Journal {
             .is_none_or(|last| age(last.at, now) >= every)
     }
 
+    /// How many keys the network held each time it changed, the oldest first. Past `most`
+    /// points, only the last change of each stretch of time is kept.
+    pub fn growth(&self, most: u64) -> Vec<(Timestamp, usize)> {
+        let mut network = BTreeSet::new();
+        let mut growth: Vec<(Timestamp, usize)> = Vec::new();
+        for entry in &self.entries {
+            match entry.step {
+                Step::Joined => network.insert(entry.key),
+                Step::Left => network.remove(&entry.key),
+                _ => continue,
+            };
+            growth.push((entry.at, network.len()));
+        }
+        let (Some((first, _)), Some((last, _))) = (growth.first(), growth.last()) else {
+            return growth;
+        };
+        let stretch = age(*first, *last) / most + 1;
+        let place = |(at, _): &(Timestamp, usize)| age(*first, *at) / stretch;
+        growth
+            .chunk_by(|a, b| place(a) == place(b))
+            .filter_map(|changes| changes.last().copied())
+            .collect()
+    }
+
     /// Writes down who joined the network and who left it since the last time.
     pub fn follow(&mut self, network: &BTreeSet<PublicKey>, now: Timestamp) -> Result<()> {
         let known: BTreeSet<PublicKey> = self
@@ -183,6 +207,28 @@ mod tests {
             step,
             found: 0,
         }
+    }
+
+    #[test]
+    fn tells_how_the_network_grew() -> Result<()> {
+        let [ann, bob, cat] = std::array::from_fn(|_| Keys::generate().public_key());
+        let path = std::env::temp_dir().join(format!("agate-test-{ann}.jsonl"));
+        let mut journal = Journal::load(&path)?;
+        assert!(journal.growth(10).is_empty());
+
+        journal.follow(&BTreeSet::from([ann, bob]), at(10))?;
+        journal.write(vec![entry(ann, Step::Activity, 15)])?;
+        journal.follow(&BTreeSet::from([ann, cat]), at(20))?;
+        journal.follow(&BTreeSet::from([ann, bob, cat]), at(110))?;
+        journal.tidy(at(2 * MONTH))?;
+        assert_eq!(
+            journal.growth(100),
+            [(at(10), 2), (at(20), 2), (at(110), 3)]
+        );
+        assert_eq!(journal.growth(2), [(at(20), 2), (at(110), 3)]);
+
+        std::fs::remove_file(path)?;
+        Ok(())
     }
 
     #[test]

@@ -1,5 +1,6 @@
+import { levels, moments } from "./axis.js";
 import { decode, encode } from "./bech32.js";
-import { pebble, slice } from "./slice.js";
+import { pebble, slice, svg } from "./slice.js";
 
 const LISTS = [
   { id: "articles", title: "Article authors", one: "Article author", who: "Author", work: "article", works: "articles" },
@@ -33,6 +34,7 @@ const HALOS_NAMED = 3;
 const BANDS_CUT = 24;
 // How much of a key src/site.rs writes to name a follower.
 const KEY_START = 16;
+const DAY = 86_400;
 
 const view = document.getElementById("view");
 const nav = document.getElementById("lists");
@@ -60,6 +62,13 @@ const seedKeys = new Set();
 const numbers = new Intl.NumberFormat("en");
 const dates = new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "short", year: "numeric" });
 const times = new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+const moment = new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" });
+const TICKS = {
+  Hours: new Intl.DateTimeFormat("en-GB", { hour: "2-digit", minute: "2-digit" }),
+  Date: new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "short" }),
+  Month: new Intl.DateTimeFormat("en-GB", { month: "short" }),
+  FullYear: new Intl.DateTimeFormat("en-GB", { year: "numeric" }),
+};
 
 function h(tag, attrs = {}, ...children) {
   const el = document.createElement(tag);
@@ -382,6 +391,23 @@ function cut(list) {
   );
 }
 
+function totals() {
+  if (!journal) return null;
+  const works = LISTS.filter((list) => !list.ofTheNetwork)
+    .flatMap((list) => list.members)
+    .flatMap((made) => made.works.filter((work) => work.acts));
+  const acts = works.reduce((sum, work) => sum + work.acts, 0);
+  return h(
+    "p",
+    { class: "totals" },
+    h("strong", {}, count(journal.network, "key", "keys")),
+    " in the network that Agate trusts, each counted once however many lists it is on. ",
+    journal.around != null && [h("strong", {}, `${fmt(journal.around)} more`), " around it, who engage with its works or are in a halo. "],
+    h("strong", {}, count(acts, "signed engagement", "signed engagements")),
+    ` with ${count(works.length, "work", "works")} to prove the lists.`,
+  );
+}
+
 function homeView() {
   document.title = "Agate";
   const tile = (list, ...more) =>
@@ -406,6 +432,7 @@ function homeView() {
         `Agate looks at what spammers do not bother with, like writing a spec or publishing an app. A key gets on a list once ${vouched(LISTS.find((list) => list.data))} that Agate already trusts engaged with its work, and each engagement is a signed event you can read.`,
       ),
       h("p", { class: "lede" }, "Relays and apps can download a list to let in the strangers worth hearing from."),
+      totals(),
     ),
     h("ul", { class: "cuts" }, LISTS.filter((list) => !list.ofTheNetwork).map((list) => tile(list))),
     h(
@@ -965,14 +992,100 @@ function visitLines({ at, members, joined, candidates = 0, published = 0 }) {
     .map((line) => h("li", { class: "visit" }, h("span", { class: "stamp" }, day(at, times)), h("span", {}, line.flat())));
 }
 
+// The size of the network holds until the next change, so the line goes by steps.
+function growthChart(points) {
+  const [start, end] = [points[0][0], points.at(-1)[0]];
+  const marks = levels(Math.max(...points.map(([, n]) => n)));
+  const x = (at) => ((at - start) / (end - start || 1)) * 100;
+  const y = (n) => 100 - (n / marks.at(-1)) * 100;
+  const put = (el, left, top) => {
+    if (left != null) el.style.left = `${left}%`;
+    if (top != null) el.style.top = `${top}%`;
+    return el;
+  };
+
+  const line = points.map(([at, n], i) => (i ? `H${x(at).toFixed(2)}V${y(n).toFixed(2)}` : `M0 ${y(n).toFixed(2)}`)).join("");
+  const last = points.at(-1)[1];
+  const total = put(h("span", { class: "total" }, fmt(last)), null, y(last));
+  const cursor = h("span", { class: "cursor", hidden: true });
+  const dot = put(h("span", { class: "dot" }), 100, y(last));
+  const tip = h("p", { class: "tip", role: "status", hidden: true });
+  const plot = h(
+    "div",
+    { class: "plot", tabindex: "0", role: "group", "aria-label": `${count(last, "key", "keys")} in the network, from ${fmt(points[0][1])} on ${dates.format(start * 1000)}. Use the arrow keys to read the other days.` },
+    marks.map((n) => put(h("span", { class: "level" }, h("span", {}, fmt(n))), null, y(n))),
+    svg("svg", { viewBox: "0 0 100 100", preserveAspectRatio: "none", "aria-hidden": "true" }, svg("path", { class: "area", d: `${line}V100H0Z` }), svg("path", { class: "line", d: line })),
+    moments(start, end).map(({ at, unit }, i) => put(h("span", { class: `moment ${i % 2 ? "spare" : ""}` }, TICKS[unit].format(at * 1000)), x(at))),
+    cursor,
+    dot,
+    total,
+    tip,
+  );
+
+  let shown = points.length - 1;
+  const show = (i) => {
+    shown = Math.max(0, Math.min(points.length - 1, i));
+    const [at, n] = points[shown];
+    put(cursor, x(at));
+    put(dot, x(at), y(n));
+    put(tip, x(at));
+    tip.classList.toggle("before", x(at) > 50);
+    tip.replaceChildren(h("strong", {}, count(n, "key", "keys")), " ", day(at, moment));
+    cursor.hidden = tip.hidden = false;
+    total.hidden = true;
+  };
+  const rest = () => {
+    shown = points.length - 1;
+    put(dot, 100, y(last));
+    cursor.hidden = tip.hidden = true;
+    total.hidden = false;
+  };
+  plot.addEventListener("pointermove", (event) => {
+    const { left, width } = plot.getBoundingClientRect();
+    const at = start + ((event.clientX - left) / width) * (end - start);
+    const next = points.findIndex((point) => point[0] >= at);
+    if (next < 1) show(next < 0 ? points.length - 1 : 0);
+    else show(at - points[next - 1][0] < points[next][0] - at ? next - 1 : next);
+  });
+  plot.addEventListener("pointerleave", rest);
+  plot.addEventListener("blur", rest);
+  plot.addEventListener("keydown", (event) => {
+    const to = { ArrowLeft: shown - 1, ArrowRight: shown + 1, Home: 0, End: points.length - 1 }[event.key];
+    if (to == null) return;
+    event.preventDefault();
+    show(to);
+  });
+
+  const daily = new Map(points.map(([at, n]) => [dates.format(at * 1000), n]));
+  return h(
+    "figure",
+    { class: "growth" },
+    h("figcaption", {}, "Keys in the network"),
+    plot,
+    h(
+      "details",
+      {},
+      h("summary", {}, "Show the days it changed"),
+      h(
+        "table",
+        {},
+        h("thead", {}, h("tr", {}, h("th", { scope: "col" }, "Day"), h("th", { scope: "col" }, "Keys at the end of it"))),
+        h("tbody", {}, [...daily].reverse().map(([date, n]) => h("tr", {}, h("td", {}, date), h("td", {}, fmt(n))))),
+      ),
+    ),
+  );
+}
+
 function journalView() {
   document.title = "Journal, Agate";
   const intro = h("header", { class: "intro" }, h("h1", {}, "Journal"));
   if (!journal) return [intro, h("p", { class: "notice" }, "The journal is missing. Run ", h("code", {}, "agate site"), " to build it.")];
+  const fresh = Object.values(journal.read).filter((when) => when.activity > journal.generated_at - DAY).length;
   intro.append(
-    h("p", { class: "lede" }, `Agate reads about a few keys at a time. The ${count(journal.network, "key", "keys")} of the network, seeds and listed keys, get a visit every day, and their relays and follows are read every week.`),
+    h("p", { class: "lede" }, `Agate reads about a few keys at a time. The ${count(journal.network, "key", "keys")} of the network, seeds and listed keys, get a visit every day, and their relays and follows are read every week. ${fresh < journal.network ? fmt(fresh) : "All"} of them got one in the last 24 hours.`),
     h("p", { class: "lede" }, `The candidates are the ${count(journal.candidates, "key", "keys")} that they engaged with or follow. ${journal.unread ? `${fmt(journal.unread)} of them wait for a first visit.` : "All of them got a visit."}`),
   );
+  if (journal.growth?.length) intro.append(growthChart([...journal.growth, [journal.generated_at, journal.network]]));
   if (!journal.visits.length) return [intro, h("p", { class: "notice" }, "Nothing was read yet.")];
   return [intro, h("ol", { class: "visits" }, journal.visits.flatMap(visitLines))];
 }

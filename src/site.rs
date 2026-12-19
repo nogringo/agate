@@ -24,6 +24,8 @@ const HALO_PAGE: usize = 1_000;
 const QUIET_WORKS_SHOWN: usize = 10;
 const MAX_URL_CHARS: usize = 500;
 const VISITS_SHOWN: usize = 100;
+/// More than the chart has pixels to tell apart.
+const GROWTH_POINTS: u64 = 1_000;
 /// Enough of a key, in hex, to tell it from any other.
 const KEY_START: usize = 16;
 /// Per person and per list: some keys sent hundreds of patches.
@@ -227,6 +229,10 @@ struct Log {
     generated_at: u64,
     /// The keys of the network, seeds included.
     network: usize,
+    /// The people who engage and those in a halo, each once, without the network.
+    around: usize,
+    /// When the network changed, and how many keys it held from then on.
+    growth: Vec<(Timestamp, usize)>,
     /// The keys it engaged with or follows, and how many of them were never read.
     candidates: usize,
     unread: usize,
@@ -660,6 +666,8 @@ async fn log(db: &NostrLmdb, rules: &Rules, queue: &Queue, journal: &Journal) ->
     Ok(Log {
         generated_at: Timestamp::now().as_secs(),
         network: queue.members.len(),
+        around: queue.around.difference(&queue.members).count(),
+        growth: journal.growth(GROWTH_POINTS),
         candidates: queue.engaged.len() + queue.followed.len(),
         unread: candidates
             .filter(|key| journal.last(key, Step::Works).is_none())
@@ -968,6 +976,12 @@ mod tests {
         assert_eq!(creators["proof"], by_creator.id.to_hex());
         assert!(!followers.any(|by| by["pubkey"] == key(&listener)));
 
+        // The seed engages too, but it is part of the network.
+        let journal = read("journal")?;
+        assert_eq!(
+            (&journal["network"], &journal["around"]),
+            (&json!(2), &json!(3))
+        );
         let sizes = read("around")?["lists"]["themes"].clone();
         assert_eq!(
             sizes,
