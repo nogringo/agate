@@ -5,8 +5,7 @@ use nostr_lmdb::NostrLmdb;
 use nostr_sdk::prelude::*;
 use serde::Serialize;
 
-use crate::exclusions::Exclusions;
-use crate::index::reason;
+use crate::index::{Rules, reason};
 use crate::network::Network;
 use crate::queue::Queue;
 use crate::review::excerpt;
@@ -24,6 +23,7 @@ const OUTSIDERS_KEPT: usize = 100;
 pub struct Cases {
     /// The reports on each person, the oldest first.
     pub people: BTreeMap<PublicKey, Vec<Report>>,
+    pub moderators: BTreeSet<PublicKey>,
 }
 
 /// What a key signed against another one for the same reason. Many apps sign two reports at
@@ -99,12 +99,13 @@ impl Cases {
         db: &NostrLmdb,
         network: &Network,
         queue: &Queue,
-        exclusions: &Exclusions,
+        rules: &Rules,
     ) -> Result<Self> {
         type Reason = (PublicKey, Option<String>);
         let mut filed: BTreeMap<PublicKey, BTreeMap<Reason, Vec<Filed>>> = BTreeMap::new();
         let open = |event: Event| {
-            if !network.contains(&event.pubkey) || exclusions.reports.contains(&event.pubkey) {
+            if !network.contains(&event.pubkey) || rules.exclusions.reports.contains(&event.pubkey)
+            {
                 return;
             }
             let reported: BTreeSet<PublicKey> = named(&event, "p", PublicKey::from_hex)
@@ -125,7 +126,10 @@ impl Cases {
         };
         scan(db, Filter::new().kind(Kind::Reporting), open).await?;
 
-        let mut cases = Self::default();
+        let mut cases = Self {
+            moderators: rules.moderators.clone(),
+            ..Self::default()
+        };
         let mut places: HashMap<EventId, Vec<(PublicKey, usize)>> = HashMap::new();
         for (key, reports) in filed {
             let report = |((by, reason), mut events): (Reason, Vec<Filed>)| {
@@ -169,7 +173,7 @@ impl Cases {
             let outside = report
                 .opinions
                 .iter()
-                .filter(|(key, _)| !network.hears(key));
+                .filter(|(key, _)| !network.hears(key) && !cases.moderators.contains(key));
             let mut outside: Vec<_> = outside.map(|(key, o)| (o.at, *key)).collect();
             outside.sort_unstable();
             for (_, key) in outside.iter().skip(OUTSIDERS_KEPT) {
@@ -177,6 +181,11 @@ impl Cases {
             }
         }
         Ok(cases)
+    }
+
+    /// Whether the opinions of `key` show with its name. The others are only counted.
+    pub fn names(&self, network: &Network, key: &PublicKey) -> bool {
+        network.hears(key) || self.moderators.contains(key)
     }
 
     /// The events that an opinion can name.
@@ -197,8 +206,9 @@ impl Cases {
 mod tests {
     use super::*;
     use crate::circles::Circles;
+    use crate::exclusions::Exclusions;
     use crate::follows::Follows;
-    use crate::index::{Index, Rules};
+    use crate::index::Index;
     use crate::list::List;
     use crate::sweep::sweep;
 
@@ -274,16 +284,18 @@ mod tests {
             db.save_event(event).await?;
         }
 
+        let moderator = Keys::generate();
         let rules = Rules {
             seeds: vec![key(&seed)],
             exclusions: Exclusions::default(),
             min_engagers: 1,
+            moderators: [key(&moderator)].into(),
         };
         let (indexes, network) = Index::all(&db, &rules).await?;
         let followers = follows.followers();
         let circles = Circles::new(&db, &indexes, &network, &followers, &rules).await?;
         let queue = Queue::new(&db, &followers, &network, &circles, &rules.exclusions).await?;
-        let cases = Cases::new(&db, &network, &queue, &rules.exclusions).await?;
+        let cases = Cases::new(&db, &network, &queue, &rules).await?;
 
         let judged = [on_member.id, on_neighbour.id, on_neighbour_note.id];
         assert_eq!(cases.events(), judged.into());
@@ -313,9 +325,13 @@ mod tests {
             let puppet = opinion(&Keys::generate(), "justified", &on_neighbour, 100 + at)?;
             db.save_event(&puppet).await?;
         }
-        let cases = Cases::new(&db, &network, &queue, &rules.exclusions).await?;
+        db.save_event(&opinion(&moderator, "unjustified", &on_neighbour, 6_000)?)
+            .await?;
+        let cases = Cases::new(&db, &network, &queue, &rules).await?;
         let opinions = &cases.people[&key(&poster)][0].opinions;
-        assert_eq!(opinions.len(), OUTSIDERS_KEPT + 1);
+        assert_eq!(opinions.len(), OUTSIDERS_KEPT + 2);
+        assert!(opinions.contains_key(&key(&moderator)));
+        assert!(!network.contains(&key(&moderator)));
         assert_eq!(opinions[&key(&seed)].stance, Stance::Unsure);
 
         drop(db);

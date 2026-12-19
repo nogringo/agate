@@ -1163,6 +1163,9 @@ function opinionsReady() {
     .then(() => desk.mine === mine && current?.kind === "moderation" && again());
 }
 
+const moderatorKeys = new Set();
+const moderates = ({ pubkey }) => moderatorKeys.has(pubkey);
+
 function signedInAgain() {
   desk.mine = undefined;
   desk.unread = false;
@@ -1175,8 +1178,9 @@ const answerTo = (report) => report.events.map(({ id }) => desk.mine?.get(id)).f
 const waiting = (made) => made.reports.filter((report) => !answerTo(report) && !involved(made, report));
 const waits = (made) => waiting(made).length > 0;
 
-function shapeCases({ keys, cases }) {
+function shapeCases({ moderators = [], keys, cases }) {
   const who = keys.map(person);
+  for (const key of moderators) moderatorKeys.add(key);
   return cases.map((made) => {
     const reports = made.reports.map((report) => {
       const opinions = (report.opinions ?? []).map((opinion) => ({ ...opinion, by: who[opinion.by] }));
@@ -1187,7 +1191,8 @@ function shapeCases({ keys, cases }) {
       inside: made.inside,
       reports,
       latest: Math.max(...reports.map(({ events }) => events.at(-1).at)),
-      heard: Math.min(...reports.map(({ opinions }) => opinions.length)),
+      // A moderator can answer everything: the others still have to be asked.
+      heard: Math.min(...reports.map(({ opinions }) => opinions.filter(({ by }) => !moderates(by)).length)),
     };
   });
 }
@@ -1209,7 +1214,7 @@ function accountBar() {
     { class: "account" },
     h("a", { class: "by", href: `#/key/${who.npub}` }, avatar(who), identity(who)),
     leave,
-    !inNetwork(pubkey) && h("p", { class: "caption" }, "This key is outside the network, so its answers are counted apart."),
+    !inNetwork(pubkey) && !moderates(who) && h("p", { class: "caption" }, "This key is outside the network, so its answers are counted apart."),
     desk.unread && h("p", { class: "caption" }, "Your earlier answers could not be read, so you may see a question again."),
   );
 }
@@ -1519,7 +1524,7 @@ function question(made, report, opinion, redraw) {
   return [
     h("fieldset", {}, h("legend", {}, "Is this report justified?"), h("div", { class: "chips" }, choices)),
     rest,
-    h("p", { class: "caption" }, heard && !opinion ? `${count(heard, "person", "people")} answered. You see what they said once you did.` : !opinion && "No one answered yet."),
+    h("p", { class: "caption" }, heard && !opinion ? `There ${heard === 1 ? "is" : "are"} ${count(heard, "answer", "answers")} already. You see ${heard === 1 ? "it" : "them"} once you gave yours.` : !opinion && "No one answered yet."),
   ];
 }
 
@@ -1527,10 +1532,11 @@ const stanceCount = (counts) => sentence(SAYS.map((says, i) => counts[i] && `${f
 
 function answers(made, report, opinion, draw) {
   const me = signedIn();
-  const others = report.opinions.filter(({ by }) => by.pubkey !== me);
+  const others = report.opinions.filter(({ by }) => by.pubkey !== me && !moderates(by));
+  const moderators = report.opinions.filter(({ by }) => by.pubkey !== me && moderates(by));
   const counts = STANCES.map((stance) => others.filter((other) => other.stance === stance).length);
   // Agate counted the reader too, unless the answer is newer than what it read.
-  const mine = opinion && !inNetwork(me) && opinion.at < (around?.generated_at ?? 0) ? STANCES.indexOf(opinion.stance) : -1;
+  const mine = opinion && !inNetwork(me) && !moderatorKeys.has(me) && opinion.at < (around?.generated_at ?? 0) ? STANCES.indexOf(opinion.stance) : -1;
   const strangers = report.outside.map((n, i) => (i === mine ? Math.max(0, n - 1) : n));
   const apart = strangers.reduce((a, b) => a + b, 0);
 
@@ -1560,6 +1566,7 @@ function answers(made, report, opinion, draw) {
     opinion
       ? h("p", { class: "sum", id: `answer-${report.events[0].id}`, tabindex: "-1" }, `Your answer: ${SAYS[STANCES.indexOf(opinion.stance)]}. `, change)
       : h("p", { class: "caption" }, made.person.pubkey === me ? "This report is about you, so it is for others to judge." : "You signed this report, so it is for others to judge."),
+    moderators.length > 0 && [h("h3", {}, moderators.length > 1 ? "What the moderators say" : "What the moderator says"), h("ol", { class: "engagers" }, moderators.map(line))],
     others.length > 0 && [
       h("h3", {}, "What the network says"),
       strip(counts, 0, 0, stanceCount(counts), "s"),

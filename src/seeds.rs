@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::io::ErrorKind;
 use std::path::Path;
 
@@ -17,6 +18,17 @@ pub fn load(path: &Path) -> Result<Vec<PublicKey>> {
         bail!("{} names no key: {how}", path.display());
     }
     Ok(seeds)
+}
+
+/// The keys whose opinions on the reports show with their name, wherever they stand. Same format
+/// as the seeds, and a missing file names no one.
+pub fn moderators(path: &Path) -> Result<BTreeSet<PublicKey>> {
+    let keys = match std::fs::read_to_string(path) {
+        Ok(text) => parse(&text).with_context(|| format!("in {}", path.display()))?,
+        Err(e) if e.kind() == ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(e).with_context(|| format!("cannot read {}", path.display())),
+    };
+    Ok(keys.into_iter().collect())
 }
 
 fn parse(text: &str) -> Result<Vec<PublicKey>> {
@@ -44,6 +56,7 @@ mod tests {
         let text = format!("# Seeds\n{}  # Ann\n\n{}\n", ann.to_bech32()?, bob.to_hex());
         assert_eq!(parse(&text)?, [ann, bob]);
         assert!(parse("npub1notakey").is_err());
+        assert!(moderators(Path::new("no/such/moderators.txt"))?.is_empty());
         Ok(())
     }
 }

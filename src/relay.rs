@@ -353,12 +353,13 @@ mod tests {
                 ..Exclusions::default()
             },
             min_engagers: 1,
+            moderators: BTreeSet::new(),
         };
         let (indexes, network) = Index::all(&db, &rules).await?;
         let followers = follows.followers();
         let circles = Circles::new(&db, &indexes, &network, &followers, &rules).await?;
         let queue = Queue::new(&db, &followers, &network, &circles, &rules.exclusions).await?;
-        let cases = Cases::new(&db, &network, &queue, &rules.exclusions).await?;
+        let cases = Cases::new(&db, &network, &queue, &rules).await?;
         let lists = Lists {
             indexes: &indexes,
             network: &network,

@@ -199,6 +199,8 @@ struct Reply {
 /// The reports that anyone can give an opinion on.
 #[derive(Serialize)]
 struct Moderation<'a> {
+    /// Their opinions are with those of the network, wherever they stand.
+    moderators: &'a BTreeSet<PublicKey>,
     /// The people reported, those who reported them and those who gave an opinion. The rest
     /// of the file names a key by its position here.
     keys: Vec<Person>,
@@ -219,10 +221,10 @@ struct Filed<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<&'a str>,
     events: Vec<Signed<'a>>,
-    /// What the network thinks of it, the oldest opinion first.
+    /// What the network and the moderators think of it, the oldest opinion first.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     opinions: Vec<Voice<'a>>,
-    /// How many keys outside the network hold each opinion. What they wrote is left out:
+    /// How many of the other keys hold each opinion. What they wrote is left out:
     /// anyone could put any text on the website.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     outside: BTreeMap<Stance, usize>,
@@ -330,7 +332,7 @@ pub async fn run(
     let followers = follows.followers();
     let circles = Circles::new(db, &indexes, &network, &followers, rules).await?;
     let queue = Queue::new(db, &followers, &network, &circles, &rules.exclusions).await?;
-    let cases = Cases::new(db, &network, &queue, &rules.exclusions).await?;
+    let cases = Cases::new(db, &network, &queue, rules).await?;
     let lists = Lists {
         indexes: &indexes,
         network: &network,
@@ -550,7 +552,12 @@ async fn moderation<'a>(
     let mut people: BTreeSet<PublicKey> = cases.people.keys().copied().collect();
     for report in cases.people.values().flatten() {
         people.insert(report.by);
-        people.extend(report.opinions.keys().filter(|key| network.hears(key)));
+        people.extend(
+            report
+                .opinions
+                .keys()
+                .filter(|key| cases.names(network, key)),
+        );
     }
     let mut keys = profiles(db, people).await?;
     // Only a person reported has a page here, with what they say about themselves.
@@ -567,7 +574,8 @@ async fn moderation<'a>(
 
     let filed = |report: &'a Report| {
         let opinions = report.opinions.iter();
-        let (ours, others): (Vec<_>, Vec<_>) = opinions.partition(|(key, _)| network.hears(key));
+        let (named, others): (Vec<_>, Vec<_>) =
+            opinions.partition(|(key, _)| cases.names(network, key));
         let voice = |(key, opinion): (&PublicKey, &'a Opinion)| Voice {
             by: positions[key],
             stance: opinion.stance,
@@ -575,7 +583,7 @@ async fn moderation<'a>(
             proof: opinion.id,
             at: opinion.at.as_secs(),
         };
-        let mut opinions: Vec<Voice> = ours.into_iter().map(voice).collect();
+        let mut opinions: Vec<Voice> = named.into_iter().map(voice).collect();
         opinions.sort_by_key(|voice| voice.at);
         let mut outside = BTreeMap::new();
         for (_, opinion) in others {
@@ -595,13 +603,18 @@ async fn moderation<'a>(
             outside,
         }
     };
+    let moderators = &cases.moderators;
     let cases = cases.people.iter().map(|(key, reports)| Case {
         key: positions[key],
         inside: network.contains(key),
         reports: reports.iter().map(filed).collect(),
     });
     let cases = cases.collect();
-    Ok(Moderation { keys, cases })
+    Ok(Moderation {
+        moderators,
+        keys,
+        cases,
+    })
 }
 
 /// Writes the keys of a halo in one file to download, and who they are in pages.
@@ -926,6 +939,7 @@ mod tests {
                 ..Default::default()
             },
             min_engagers: 1,
+            moderators: BTreeSet::new(),
         };
         let follows = Follows::open(&path.join("follows"))?;
         let journal = Journal::load(&path.join("journal.jsonl"))?;
@@ -995,6 +1009,7 @@ mod tests {
             seeds: vec![seed.public_key(), other_seed.public_key()],
             exclusions: Exclusions::default(),
             min_engagers: 2,
+            moderators: BTreeSet::new(),
         };
         let follows = Follows::open(&path.join("follows"))?;
         let journal = Journal::load(&path.join("journal.jsonl"))?;
@@ -1052,8 +1067,10 @@ mod tests {
         };
         let by_creator_too = opinion(&creator, "unjustified", "They only disagree")?;
         let by_reader_too = opinion(&reader, "justified", "Buy my coin")?;
+        let moderator = Keys::generate();
+        let by_moderator = opinion(&moderator, "unsure", "The note is gone")?;
         let events = [&theme, &on(&theme, &seed)?, &by_reader, &answer];
-        let moderation = [&report, &by_creator_too, &by_reader_too];
+        let moderation = [&report, &by_creator_too, &by_reader_too, &by_moderator];
         for event in events.into_iter().chain(moderation) {
             db.save_event(event).await?;
         }
@@ -1074,6 +1091,7 @@ mod tests {
             seeds: vec![seed.public_key()],
             exclusions: Exclusions::default(),
             min_engagers: 1,
+            moderators: [moderator.public_key()].into(),
         };
         let journal = Journal::load(&path.join("journal.jsonl"))?;
         // Left by a halo that was larger.
@@ -1130,9 +1148,21 @@ mod tests {
         let filed = &case["reports"][0];
         assert_eq!(*name(&filed["by"]), key(&seed));
         assert_eq!(filed["outside"], json!({ "justified": 1 }));
-        assert_eq!(filed["opinions"].as_array().unwrap().len(), 1);
-        assert_eq!(*name(&filed["opinions"][0]["by"]), key(&creator));
-        assert_eq!(filed["opinions"][0]["text"], "They only disagree");
+        let opinions = filed["opinions"].as_array().unwrap().iter();
+        let opinions: BTreeMap<&str, &str> = opinions
+            .map(|opinion| {
+                let by = name(&opinion["by"]).as_str().unwrap();
+                (by, opinion["text"].as_str().unwrap())
+            })
+            .collect();
+        assert_eq!(
+            opinions,
+            BTreeMap::from([
+                (key(&creator).as_str(), "They only disagree"),
+                (key(&moderator).as_str(), "The note is gone"),
+            ])
+        );
+        assert_eq!(moderation["moderators"], json!([key(&moderator)]));
         assert!(!moderation.to_string().contains("Buy my coin"));
 
         // The seed engages too, but it is part of the network.

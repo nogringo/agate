@@ -41,7 +41,11 @@ pub async fn sweep(
             useless.push(event.id);
         }
     };
-    scan(db, people, |event| sort(&event, queue.keeps(&event.pubkey))).await?;
+    let judge = |event: Event| {
+        let moderates = cases.moderators.contains(&event.pubkey);
+        sort(&event, queue.keeps(&event.pubkey) || moderates);
+    };
+    scan(db, people, judge).await?;
     for list in List::ALL {
         let judge = |event: Event| {
             let work = event.coordinate();

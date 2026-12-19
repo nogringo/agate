@@ -345,6 +345,7 @@ mod tests {
             seeds: vec![key(&seed), key(&other_seed)],
             exclusions: Exclusions::default(),
             min_engagers: 2,
+            moderators: BTreeSet::new(),
         };
         let (indexes, network) = Index::all(&db, &rules).await?;
         let circles = Circles::new(&db, &indexes, &network, &followers, &rules).await?;
@@ -374,7 +375,7 @@ mod tests {
             &bob,
         ];
         assert_eq!(queue.around, around.map(key).into());
-        let cases = Cases::new(&db, &network, &queue, &rules.exclusions).await?;
+        let cases = Cases::new(&db, &network, &queue, &rules).await?;
         sweep(&db, &indexes, &network, &circles, &queue, &cases).await?;
         let left = db.query(Filter::new()).await?;
         let left: BTreeSet<EventId> = left.iter().map(|event| event.id).collect();

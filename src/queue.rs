@@ -325,6 +325,7 @@ mod tests {
             seeds: vec![key(&seed), key(&other_seed)],
             exclusions: Exclusions::default(),
             min_engagers: 2,
+            moderators: BTreeSet::new(),
         };
         let (indexes, network) = Index::all(&db, &rules).await?;
         let followers = follows.followers();
@@ -336,7 +337,7 @@ mod tests {
         let followed = BTreeMap::from([(key(&dora), 2), (key(&mallory), 1)]);
         assert_eq!(queue.followed, followed);
 
-        let cases = Cases::new(&db, &network, &queue, &rules.exclusions).await?;
+        let cases = Cases::new(&db, &network, &queue, &rules).await?;
         let deleted = sweep(&db, &indexes, &network, &circles, &queue, &cases).await?;
         assert_eq!(deleted, useless.len());
         let left = db.query(Filter::new()).await?;

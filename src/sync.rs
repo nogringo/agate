@@ -146,20 +146,20 @@ fn engagement_with(works: &[&Coordinate], network: &[PublicKey], listed: bool) -
     filters
 }
 
-/// What people think of `reports`. The opinions of `network` are asked for on their own, so
-/// that no flood hides them.
-fn opinions_on(reports: &BTreeSet<EventId>, network: &[PublicKey]) -> Vec<Filter> {
+/// What people think of `reports`. The opinions of `named`, the network and the moderators, are
+/// asked for on their own, so that no flood hides them.
+fn opinions_on(reports: &BTreeSet<EventId>, named: &[PublicKey]) -> Vec<Filter> {
     let labels = Filter::new().kind(Kind::Label);
     let ours = labels
         .clone()
         .custom_tag(SingleLetterTag::UPPERCASE_L, NAMESPACE);
-    let of_network = network.chunks(AUTHORS_PER_REQUEST);
-    let of_network = of_network.map(|keys| ours.clone().authors(keys.iter().copied()));
+    let of_named = named.chunks(AUTHORS_PER_REQUEST);
+    let of_named = of_named.map(|keys| ours.clone().authors(keys.iter().copied()));
     // Each report has a budget. The namespace would have one too, for all of them together.
     let reports: Vec<EventId> = reports.iter().copied().collect();
     let of_everyone = reports.chunks(REPORTS_PER_REQUEST);
     let of_everyone = of_everyone.map(|ids| labels.clone().events(ids.iter().copied()));
-    of_network.chain(of_everyone).collect()
+    of_named.chain(of_everyone).collect()
 }
 
 /// Whether Agate can read the event. Most zaps go to notes and most labels are about
@@ -357,10 +357,10 @@ pub async fn run(
         let followers = follows.followers();
         let circles = Circles::new(db, &indexes, &network, &followers, rules).await?;
         let queue = Queue::new(db, &followers, &network, &circles, &rules.exclusions).await?;
-        let mut cases = Cases::new(db, &network, &queue, &rules.exclusions).await?;
+        let mut cases = Cases::new(db, &network, &queue, rules).await?;
         if !heard_opinions {
             run.opinions(&cases, &network).await?;
-            cases = Cases::new(db, &network, &queue, &rules.exclusions).await?;
+            cases = Cases::new(db, &network, &queue, rules).await?;
             heard_opinions = true;
         }
         let lists = site::Lists {
@@ -465,12 +465,16 @@ impl Run<'_> {
     }
 
     /// Reads what people think of the reports. An opinion may come at any time about a report
-    /// of any age, so all of them are asked for again.
+    /// of any age, so all of them are asked for again. A moderator can be outside the network,
+    /// where nothing else reads their profile.
     async fn opinions(&self, cases: &Cases, network: &Network) -> Result<bool> {
         let heard = network.keys().filter(|key| network.hears(key));
-        let heard: Vec<PublicKey> = heard.copied().collect();
-        self.ask_all("opinions", opinions_on(&cases.events(), &heard))
-            .await
+        let named: BTreeSet<PublicKey> = heard.chain(&cases.moderators).copied().collect();
+        let named: Vec<PublicKey> = named.into_iter().collect();
+        let moderators: Vec<PublicKey> = cases.moderators.iter().copied().collect();
+        let mut filters = opinions_on(&cases.events(), &named);
+        filters.extend(latest([Kind::Metadata], &moderators));
+        self.ask_all("opinions", filters).await
     }
 
     async fn relay_lists(&self, keys: &[PublicKey]) -> Result<RelayLists> {

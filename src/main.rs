@@ -53,6 +53,10 @@ struct Cli {
     #[arg(long, global = true, default_value = "exclusions.txt")]
     exclusions: PathBuf,
 
+    /// Keys whose opinions on the reports show with their name on the website, one per line
+    #[arg(long, global = true, default_value = "moderators.txt")]
+    moderators: PathBuf,
+
     /// How many independent keys must engage with the work of an author: seeds and listed
     /// keys, from outside the author's own group. Also how many must follow or answer the
     /// people around the lists
@@ -154,6 +158,7 @@ async fn main() -> Result<()> {
         seeds: seeds::load(&cli.seeds)?,
         exclusions: Exclusions::load(&cli.exclusions)?,
         min_engagers: cli.min_engagers.into(),
+        moderators: seeds::moderators(&cli.moderators)?,
     };
     let journal = cli.db.join("journal.jsonl");
     // Reading all of them takes seconds, and the lists of works do not need them.

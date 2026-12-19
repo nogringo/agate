@@ -58,6 +58,8 @@ The label is `justified`, `unjustified` or `unsure`, and the content says why, o
 
 The opinions of the network are shown with their names. Those of the other keys are only counted, apart, since one person can hold many keys.
 
+Agate can also have moderators: keys chosen by hand, whose opinions are shown with their names wherever they stand, apart from those of the network. A moderator can be an AI, and then its profile has to say so. It has no more power than anyone else: an opinion takes no one off a list, and a report that only a moderator answered still waits for the network.
+
 ## Using a list
 
 A list is small, so an app can download it and look keys up on its own side. A key is either on a list or unknown, and unknown is not a no: each app decides, for example a push server stays quiet and a comment shows collapsed.
@@ -129,6 +131,8 @@ npub1... # spam, taken out with what it brought in
 npub1... engagement # stays listed, but keeps bringing spammers in
 npub1... reports # stays listed, but reports people who did nothing wrong
 ```
+
+`moderators.txt`, `--moderators` to read another file, holds the keys of the moderators, one per line like the seeds. They have no say on the lists: a moderator outside the network stays outside it. Without the file, there is no moderator.
 
 `engagers --list specs` prints the people who engage with the specs of someone on the list, and `--json` adds the ids of the events that prove it. The keys of the network are there as soon as they engaged. Any other key needs two independent keys of the network that follow it or answered it: one that follows it and another that answered it will do. An answer is a comment, a reply or a reaction other than `-` to what it did with a work. Without that, an app that shows the comments of the people on this list would show anyone who writes one. These people bring no one in, and they cannot be reporters: being worth hearing from is one thing, and choosing who else gets in is another.
 
@@ -206,4 +210,4 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now agate-relay.service
 ```
 
-Exclusions go in `/var/lib/agate/exclusions.txt`, and the next run of the timer applies them.
+Exclusions go in `/var/lib/agate/exclusions.txt` and moderators in `/var/lib/agate/moderators.txt`, and the next run of the timer applies them.

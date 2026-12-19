@@ -105,13 +105,15 @@ impl Author {
     }
 }
 
-/// What decides who is on a list. All of it is published with the lists.
+/// What someone chose by hand. All of it is published with the lists.
 pub struct Rules {
     /// The keys the network starts from.
     pub seeds: Vec<PublicKey>,
     pub exclusions: Exclusions,
     /// How many independent keys must count for an author.
     pub min_engagers: usize,
+    /// Their opinions on the reports show with their name. They have no say on the lists.
+    pub moderators: BTreeSet<PublicKey>,
 }
 
 pub struct Index {
@@ -501,6 +503,7 @@ mod tests {
             seeds: seeds.iter().map(|seed| seed.public_key()).collect(),
             exclusions: Exclusions::default(),
             min_engagers,
+            moderators: BTreeSet::new(),
         }
     }
 
