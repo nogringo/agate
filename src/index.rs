@@ -81,9 +81,6 @@ pub struct Author {
     pub engagement: Vec<Engagement>,
     /// Engagement from outside the network, or from the author's own group.
     pub set_aside: Vec<Engagement>,
-    /// Confirmations by keys outside the network, one per report and key. Anyone can sign
-    /// as many as they like, so they are counted and not kept.
-    pub outside: usize,
     /// How many of the keys that count the seeds reach by chains that share no key, up to
     /// what the list asks for.
     pub independent: usize,
@@ -94,14 +91,9 @@ impl Author {
         self.engagement.iter().map(|e| e.engager).collect()
     }
 
-    /// The keys that engaged without counting, but for the ones behind `outside`.
+    /// The keys that engaged without counting.
     pub fn uncounted(&self) -> BTreeSet<PublicKey> {
         self.set_aside.iter().map(|e| e.engager).collect()
-    }
-
-    /// How much engagement does not count: keys, and confirmations from outside the network.
-    pub fn not_counted(&self) -> usize {
-        self.uncounted().len() + self.outside
     }
 
     pub fn engagers_by(&self, action: usize) -> BTreeSet<PublicKey> {
@@ -155,8 +147,7 @@ impl Index {
     }
 
     /// Who engaged with whose work, the engager first. A report costs nothing and anyone can
-    /// repeat it, so reports bring no one into the network: the key that confirms one has
-    /// to be part of it already.
+    /// repeat it, so reports bring no one into the network: a reporter is part of it already.
     fn ties(indexes: &[Self]) -> impl Iterator<Item = [PublicKey; 2]> {
         let earned = indexes.iter().filter(|index| index.list != List::Reporters);
         earned.flat_map(|index| {
@@ -177,8 +168,8 @@ impl Index {
 
     /// Every other key's engagement, before any of it is set aside, and the network it
     /// draws from the seeds. Each kind of event is read once for all the lists, and only
-    /// what the lists show is kept. The reports come last: which ones are kept depends on
-    /// the network, and they add nothing to it.
+    /// what the lists show is kept. The reports come last: only those of the network are
+    /// kept, and they add nothing to it.
     async fn load(db: &NostrLmdb, rules: &Rules) -> Result<(Vec<Self>, Network)> {
         let mut indexes: Vec<Self> = List::ALL
             .into_iter()
@@ -216,7 +207,7 @@ impl Index {
         let ties = Self::ties(&indexes);
         let network = Network::new(&rules.seeds, ties, &rules.exclusions, rules.min_engagers);
         for index in indexes.iter_mut().filter(reports) {
-            index.load_reports(db, &network).await?;
+            index.load_reports(db, &network, &rules.exclusions).await?;
         }
         Ok((indexes, network))
     }
@@ -247,13 +238,21 @@ impl Index {
         scan(db, Filter::new().kind(kind), keep).await
     }
 
-    /// NIP-56. A reporter's works are its reports, one per key it reported, and the
-    /// engagement with a report is every other key's report on that same key. A key that
-    /// the network does not hear confirms no one, and there can be any number of them, so
-    /// each reporter only gets a count of those.
-    async fn load_reports(&mut self, db: &NostrLmdb, network: &Network) -> Result<()> {
+    /// NIP-56. The reporters are the keys of the network that reported someone. A reporter's
+    /// works are its reports, one per key it reported, and the engagement with a report is
+    /// every other reporter's report on that same key. It is there to be read: no reporter
+    /// needs it.
+    async fn load_reports(
+        &mut self,
+        db: &NostrLmdb,
+        network: &Network,
+        exclusions: &Exclusions,
+    ) -> Result<()> {
         let mut reported: BTreeMap<PublicKey, BTreeMap<PublicKey, Report>> = BTreeMap::new();
         let keep_first = |event: Event| {
+            if !network.contains(&event.pubkey) || exclusions.reports.contains(&event.pubkey) {
+                return;
+            }
             let report = Report::of(&event);
             for tag in event.tags.iter().filter(|tag| tag.kind() == "p") {
                 let Some(key) = tag.content().and_then(|key| PublicKey::from_hex(key).ok()) else {
@@ -277,10 +276,6 @@ impl Index {
         for (key, reports) in &reported {
             let npub = key.to_bech32()?;
             self.events[CONFIRMATION] += if reports.len() > 1 { reports.len() } else { 0 };
-            let heard: Vec<(&PublicKey, &Report)> = reports
-                .iter()
-                .filter(|(reporter, _)| network.hears(reporter))
-                .collect();
             for (reporter, report) in reports {
                 // Reports have no address: this one only tells a reporter's works apart.
                 let work = Coordinate::new(Kind::Reporting, *reporter).identifier(key.to_hex());
@@ -293,20 +288,17 @@ impl Index {
                         created_at: report.created_at,
                     },
                 );
-                let confirmations = heard.iter().filter(|(other, _)| *other != reporter);
-                let before = author.engagement.len();
+                let confirmations = reports.iter().filter(|(other, _)| *other != reporter);
                 author
                     .engagement
                     .extend(confirmations.map(|(other, confirmation)| Engagement {
                         action: CONFIRMATION,
-                        engager: **other,
+                        engager: *other,
                         work: work.clone(),
                         proof: confirmation.id,
                         text: String::new(),
                         created_at: confirmation.created_at,
                     }));
-                let kept = author.engagement.len() - before;
-                author.outside += reports.len() - 1 - kept;
             }
         }
         Ok(())
@@ -316,12 +308,18 @@ impl Index {
         self.authors.values().map(|author| author.works.len()).sum()
     }
 
-    /// Authors that enough independent keys engaged with, most engaged first.
+    /// A reporter earned its place on another list, or is a seed: no one has to confirm it.
+    fn belongs(&self, author: &Author) -> bool {
+        self.list == List::Reporters || author.independent >= self.min_engagers
+    }
+
+    /// Authors that enough independent keys engaged with, and every reporter, most engaged
+    /// first.
     pub fn members(&self) -> Vec<(&PublicKey, &Author)> {
         let mut members: Vec<_> = self
             .authors
             .iter()
-            .filter(|(_, author)| author.independent >= self.min_engagers)
+            .filter(|(_, author)| self.belongs(author))
             .collect();
         members.sort_by_key(|(_, author)| std::cmp::Reverse(author.engagers().len()));
         members
@@ -334,11 +332,11 @@ impl Index {
             .authors
             .iter()
             .filter(|(_, author)| {
-                let engaged = author.engagers().len() + author.not_counted();
-                author.independent < self.min_engagers && engaged >= self.min_engagers
+                let engaged = author.engagers().len() + author.uncounted().len();
+                !self.belongs(author) && engaged >= self.min_engagers
             })
             .collect();
-        left_out.sort_by_key(|(_, author)| std::cmp::Reverse(author.not_counted()));
+        left_out.sort_by_key(|(_, author)| std::cmp::Reverse(author.uncounted().len()));
         left_out
     }
 
@@ -348,9 +346,7 @@ impl Index {
         let mut unlisted: Vec<_> = self
             .authors
             .iter()
-            .filter(|(_, author)| {
-                author.independent < self.min_engagers && !author.engagement.is_empty()
-            })
+            .filter(|(_, author)| !self.belongs(author) && !author.engagement.is_empty())
             .collect();
         unlisted.sort_by_key(|(_, author)| {
             std::cmp::Reverse((author.independent, author.engagers().len()))
@@ -675,86 +671,58 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn keeps_a_reporter_that_a_key_of_the_network_confirms() -> Result<()> {
-        let path =
-            std::env::temp_dir().join(format!("agate-test-{}", Keys::generate().public_key()));
-        let db = NostrLmdb::open(&path).await?;
-
-        let [seed, ann, newcomer, spammer, troll, puppet, victim] =
-            std::array::from_fn(|_| Keys::generate());
-        let by_ann = theme(&ann)?;
-        let confirmation = report(&ann, &spammer)?;
+    async fn lists_the_keys_of_the_network_that_reported_someone() -> Result<()> {
+        let [seed, ann, bob, newcomer, spammer, victim] = std::array::from_fn(|_| Keys::generate());
+        let (by_ann, by_bob) = (theme(&ann)?, theme(&bob)?);
+        let by_seed = report(&seed, &spammer)?;
         let events = [
             like(&seed, &by_ann)?,
+            like(&seed, &by_bob)?,
+            by_seed.clone(),
+            report(&ann, &spammer)?,
+            report(&ann, &victim)?,
+            // Repeating the reports of the network does not make a reporter.
             report(&newcomer, &spammer)?,
-            report(&troll, &victim)?,
-            report(&puppet, &victim)?,
-            // Engaging with Ann does not make the puppet a key of the network.
-            like(&puppet, &by_ann)?,
-            confirmation.clone(),
+            report(&newcomer, &victim)?,
             by_ann,
+            by_bob,
         ];
-        for event in &events {
-            db.save_event(event).await?;
-        }
+        let (path, db) = store(&events.iter().collect::<Vec<_>>()).await?;
 
-        let rules = rules(&[&seed], 1);
+        // Bob is on a list and reported no one.
+        let mut rules = rules(&[&seed], 1);
         let reporters = Index::build(&db, List::Reporters, &rules).await?;
         assert_eq!(
             keys(reporters.members()),
-            BTreeSet::from([newcomer.public_key()])
+            BTreeSet::from([seed.public_key(), ann.public_key()])
         );
-        let kept = &reporters.authors[&newcomer.public_key()];
-        let proofs: Vec<EventId> = kept.of(CONFIRMATION).map(|e| e.proof).collect();
-        assert_eq!(proofs, [confirmation.id]);
-        let title = kept.works.values().next().unwrap().title.as_deref();
+        assert!(!reporters.authors.contains_key(&newcomer.public_key()));
+        assert!(reporters.left_out().is_empty() && reporters.unlisted().is_empty());
+
+        let by = &reporters.authors[&ann.public_key()];
+        assert_eq!(by.works.len(), 2);
+        let proofs: Vec<EventId> = by.of(CONFIRMATION).map(|e| e.proof).collect();
+        assert_eq!(proofs, [by_seed.id]);
+        let title = by.works.values().next().unwrap().title.as_deref();
         assert!(title.unwrap().starts_with("spam: npub1"));
-        // Ann is confirmed by a key that is not part of the network, like the other two.
+        // Only the seed brought Ann in, so it is listed with a confirmation that does not count.
+        let seeded = &reporters.authors[&seed.public_key()];
+        assert!(seeded.engagement.is_empty());
+        assert_eq!(seeded.uncounted(), BTreeSet::from([ann.public_key()]));
+
+        rules.exclusions.reports.insert(ann.public_key());
+        let reporters = Index::build(&db, List::Reporters, &rules).await?;
         assert_eq!(
-            keys(reporters.left_out()),
-            BTreeSet::from([ann.public_key(), troll.public_key(), puppet.public_key()])
+            keys(reporters.members()),
+            BTreeSet::from([seed.public_key()])
         );
+        let seeded = &reporters.authors[&seed.public_key()];
+        assert!(seeded.uncounted().is_empty());
         let themes = Index::build(&db, List::Themes, &rules).await?;
-        assert_eq!(keys(themes.members()), BTreeSet::from([ann.public_key()]));
-
-        drop(db);
-        std::fs::remove_dir_all(path)?;
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn counts_the_reports_from_outside_the_network_without_keeping_them() -> Result<()> {
-        const FLOOD: usize = 300;
-        let [seed, ann, victim, other_victim] = std::array::from_fn(|_| Keys::generate());
-        let flood: Vec<Keys> = (0..FLOOD).map(|_| Keys::generate()).collect();
-        let by_ann = theme(&ann)?;
-        let confirmation = report(&ann, &victim)?;
-        let mut events = vec![like(&seed, &by_ann)?, by_ann, confirmation.clone()];
-        for puppet in &flood {
-            events.push(report(puppet, &victim)?);
-            events.push(report(puppet, &other_victim)?);
-        }
-        let (path, db) = store(&events.iter().collect::<Vec<_>>()).await?;
-
-        let reporters = Index::build(&db, List::Reporters, &rules(&[&seed], 1)).await?;
-        assert_eq!(reporters.authors.len(), FLOOD + 1);
-        assert_eq!(reporters.events[CONFIRMATION], 2 * FLOOD + 1);
-        // Each puppet keeps what Ann signed, and a count of what the others did.
-        let kept = |author: &Author| author.engagement.len() + author.set_aside.len();
-        assert_eq!(reporters.authors.values().map(kept).sum::<usize>(), FLOOD);
-        for puppet in &flood {
-            let puppet = &reporters.authors[&puppet.public_key()];
-            let proofs: Vec<EventId> = puppet.engagement.iter().map(|e| e.proof).collect();
-            assert_eq!(proofs, [confirmation.id]);
-            assert_eq!(puppet.outside, 2 * (FLOOD - 1));
-        }
-        let left_out = &reporters.authors[&ann.public_key()];
-        assert_eq!((kept(left_out), left_out.outside), (0, FLOOD));
         assert_eq!(
-            keys(reporters.left_out()),
-            BTreeSet::from([ann.public_key()])
+            keys(themes.members()),
+            BTreeSet::from([ann.public_key(), bob.public_key()])
         );
-        assert_eq!(reporters.members().len(), FLOOD);
 
         drop(db);
         std::fs::remove_dir_all(path)?;

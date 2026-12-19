@@ -7,7 +7,7 @@ use nostr_sdk::prelude::*;
 
 use crate::exclusions::Exclusions;
 use crate::follows::Follows;
-use crate::index::{ENGAGEMENT, Index, signed};
+use crate::index::{ENGAGEMENT, signed};
 use crate::journal::{DAY, Journal, MONTH, Step, WEEK};
 use crate::list::List;
 use crate::network::Network;
@@ -17,7 +17,6 @@ use crate::store;
 const KEYS_AT_ONCE: usize = 20;
 /// Most of the keys that the network follows published no work, so more of them fit.
 const FOLLOWED_AT_ONCE: usize = 100;
-const REPORTED_AT_ONCE: usize = 200;
 
 /// The keys to read in one go, all for the same reason.
 pub enum Batch {
@@ -25,19 +24,12 @@ pub enum Batch {
     Members(Vec<PublicKey>),
     /// Keys that the network engaged with or follows: only their works.
     Candidates(Vec<PublicKey>),
-    /// Keys that the network reported: who else reported them.
-    Reported(Vec<PublicKey>),
-    /// Listed reporters from outside the network: only who they are.
-    Reporters(Vec<PublicKey>),
 }
 
 impl Batch {
     pub fn keys(&self) -> &[PublicKey] {
         match self {
-            Self::Members(keys)
-            | Self::Candidates(keys)
-            | Self::Reported(keys)
-            | Self::Reporters(keys) => keys,
+            Self::Members(keys) | Self::Candidates(keys) => keys,
         }
     }
 
@@ -46,29 +38,24 @@ impl Batch {
         match self {
             Self::Members(_) => Step::Activity,
             Self::Candidates(_) => Step::Works,
-            Self::Reported(_) => Step::Reports,
-            Self::Reporters(_) => Step::Relays,
         }
     }
 }
 
-/// Who there is to read about. Anyone can publish a work or a report, so every key here
-/// comes from what a key of the network signed.
+/// Who there is to read about. Anyone can publish a work, so every key here comes from what
+/// a key of the network signed.
 pub struct Queue {
     pub members: BTreeSet<PublicKey>,
     /// The authors that the network engaged with, not listed yet.
     pub engaged: BTreeSet<PublicKey>,
     /// The keys that the network follows, and how many of its keys follow each.
     pub followed: BTreeMap<PublicKey, usize>,
-    pub reported: BTreeSet<PublicKey>,
-    pub reporters: BTreeSet<PublicKey>,
 }
 
 impl Queue {
     pub async fn new(
         db: &NostrLmdb,
         follows: &Follows,
-        indexes: &[Index],
         network: &Network,
         exclusions: &Exclusions,
     ) -> Result<Self> {
@@ -85,22 +72,10 @@ impl Queue {
         }
         followed.retain(|key, _| outside(key) && !engaged.contains(key));
 
-        let (mut reported, mut reporters) = (BTreeSet::new(), BTreeSet::new());
-        for index in indexes.iter().filter(|i| i.list == List::Reporters) {
-            let listed = index.members().into_iter().map(|(key, _)| *key);
-            reporters.extend(listed.filter(outside));
-            for (_, author) in index.authors.iter().filter(|(key, _)| network.hears(key)) {
-                // The identifier of a report is the key it reports.
-                let reports = author.works.keys();
-                reported.extend(reports.filter_map(|r| PublicKey::from_hex(&r.identifier).ok()));
-            }
-        }
         Ok(Self {
             members: network.keys().copied().collect(),
             engaged,
             followed,
-            reported,
-            reporters,
         })
     }
 
@@ -128,8 +103,6 @@ impl Queue {
             journal.due(key, Step::Works, DAY, now) || journal.due(key, Step::Activity, DAY, now)
         };
         let engaged = |key: &PublicKey| journal.due(key, Step::Works, DAY, now);
-        let reported = |key: &PublicKey| journal.due(key, Step::Reports, WEEK, now);
-        let reporter = |key: &PublicKey| journal.due(key, Step::Relays, WEEK, now);
         take(
             oldest_first(&self.members, Step::Activity, &member),
             KEYS_AT_ONCE,
@@ -138,14 +111,6 @@ impl Queue {
         .or_else(|| {
             let due = oldest_first(&self.engaged, Step::Works, &engaged);
             take(due, KEYS_AT_ONCE, Batch::Candidates)
-        })
-        .or_else(|| {
-            let due = oldest_first(&self.reported, Step::Reports, &reported);
-            take(due, REPORTED_AT_ONCE, Batch::Reported)
-        })
-        .or_else(|| {
-            let due = oldest_first(&self.reporters, Step::Relays, &reporter);
-            take(due, REPORTED_AT_ONCE, Batch::Reporters)
         })
         .or_else(|| {
             let mut due = self.followed_due(journal, now);
@@ -210,7 +175,7 @@ async fn engaged(db: &NostrLmdb, network: &Network) -> Result<BTreeSet<PublicKey
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::index::Rules;
+    use crate::index::{Index, Rules};
     use crate::journal::Entry;
     use crate::sweep::sweep;
 
@@ -287,7 +252,6 @@ mod tests {
             by_id,
             on_a_note,
             report(&ann, &spammer)?,
-            report(&puppet, &spammer)?,
             profile(&ann)?,
             profile(&bob)?,
             by_ann.clone(),
@@ -300,6 +264,7 @@ mod tests {
             by_mallory.clone(),
             like(&puppet, &by_ann)?,
             like(&puppet, &by_mallory)?,
+            report(&puppet, &spammer)?,
             report(&puppet, &victim)?,
             profile(&puppet)?,
         ];
@@ -319,13 +284,12 @@ mod tests {
             min_engagers: 2,
         };
         let (indexes, network) = Index::all(&db, &rules).await?;
-        let queue = Queue::new(&db, &follows, &indexes, &network, &rules.exclusions).await?;
+        let queue = Queue::new(&db, &follows, &network, &rules.exclusions).await?;
         let members = BTreeSet::from([key(&seed), key(&other_seed), key(&ann)]);
         assert_eq!(queue.members, members);
         assert_eq!(queue.engaged, BTreeSet::from([key(&bob), key(&carl)]));
         let followed = BTreeMap::from([(key(&dora), 2), (key(&mallory), 1)]);
         assert_eq!(queue.followed, followed);
-        assert_eq!(queue.reported, BTreeSet::from([key(&spammer)]));
 
         let deleted = sweep(&db, &indexes, &network, &queue).await?;
         assert_eq!(deleted, useless.len());
@@ -335,8 +299,8 @@ mod tests {
 
         // A key taken out by hand is not read, even when the network points at it.
         rules.exclusions.keys.extend([key(&bob), key(&dora)]);
-        let (indexes, network) = Index::all(&db, &rules).await?;
-        let queue = Queue::new(&db, &follows, &indexes, &network, &rules.exclusions).await?;
+        let (_, network) = Index::all(&db, &rules).await?;
+        let queue = Queue::new(&db, &follows, &network, &rules.exclusions).await?;
         assert_eq!(queue.engaged, BTreeSet::from([key(&carl)]));
         assert_eq!(queue.followed, BTreeMap::from([(key(&mallory), 1)]));
 
@@ -347,14 +311,11 @@ mod tests {
 
     #[test]
     fn takes_the_network_first_and_leaves_alone_who_was_read_recently() -> Result<()> {
-        let [ann, bob, carl, dora, spammer, fan] =
-            std::array::from_fn(|_| Keys::generate().public_key());
+        let [ann, bob, carl, dora] = std::array::from_fn(|_| Keys::generate().public_key());
         let queue = Queue {
             members: BTreeSet::from([ann]),
             engaged: BTreeSet::from([bob]),
             followed: BTreeMap::from([(carl, 1), (dora, 5)]),
-            reported: BTreeSet::from([spammer]),
-            reporters: BTreeSet::from([fan]),
         };
         let path = std::env::temp_dir().join(format!("agate-test-{ann}.jsonl"));
         let mut journal = Journal::load(&path)?;
@@ -372,8 +333,6 @@ mod tests {
         };
         let members = |keys| Some((std::mem::discriminant(&Batch::Members(vec![])), keys));
         let candidates = |keys| Some((std::mem::discriminant(&Batch::Candidates(vec![])), keys));
-        let reported = |keys| Some((std::mem::discriminant(&Batch::Reported(vec![])), keys));
-        let reporters = |keys| Some((std::mem::discriminant(&Batch::Reporters(vec![])), keys));
 
         // Ann was a candidate until now: what she did is still to be read.
         journal.write(vec![read(ann, Step::Works, 1)])?;
@@ -387,10 +346,6 @@ mod tests {
             read(ann, Step::Activity, 0),
             read(bob, Step::Works, 1),
         ])?;
-        assert_eq!(next(&journal, &nobody, day(0)), reported(vec![spammer]));
-        journal.write(vec![read(spammer, Step::Reports, 0)])?;
-        assert_eq!(next(&journal, &nobody, day(0)), reporters(vec![fan]));
-        journal.write(vec![read(fan, Step::Relays, 0)])?;
         // The one that most keys follow comes first.
         assert_eq!(
             next(&journal, &nobody, day(0)),

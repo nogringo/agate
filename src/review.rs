@@ -13,6 +13,7 @@ use crate::list::List;
 const VIEWER: &str = "https://njump.me";
 const EXCERPT_CHARS: usize = 280;
 const WORKS_SHOWN: usize = 10;
+const UNCOUNTED: &str = "Own group, or set aside by hand";
 
 pub async fn run(db: &NostrLmdb, list: List, rules: &Rules, limit: Option<usize>) -> Result<()> {
     let index = Index::build(db, list, rules).await?;
@@ -36,9 +37,9 @@ pub async fn run(db: &NostrLmdb, list: List, rules: &Rules, limit: Option<usize>
 
     println!("# {}\n", capitalized(title));
     println!(
-        "{kept} of {} {title} have at least {}. Showing {}.",
+        "{kept} of {} {title} {}. Showing {}.",
         index.authors.len(),
-        list.counted(rules.min_engagers),
+        list.rule(rules.min_engagers),
         members.len(),
     );
     if names.known.is_empty() {
@@ -68,17 +69,17 @@ pub async fn run(db: &NostrLmdb, list: List, rules: &Rules, limit: Option<usize>
             left_out.len(),
         );
         for (pubkey, author) in &left_out {
-            let uncounted: Vec<String> = not_counted(author, &names)?
-                .iter()
-                .map(|(label, who)| format!(" {label}: {who}."))
-                .collect();
-            println!(
-                "- {}, {} counted, {} independent.{}",
+            print!(
+                "- {}, {} counted, {} independent.",
                 names.link(pubkey)?,
                 author.engagers().len(),
                 author.independent,
-                uncounted.concat(),
             );
+            let uncounted = author.uncounted();
+            if !uncounted.is_empty() {
+                print!(" {UNCOUNTED}: {}.", names.links(&uncounted)?);
+            }
+            println!();
         }
     }
     Ok(())
@@ -157,25 +158,11 @@ fn engagement(author: &Author, names: &Names) -> Result<()> {
     if !confirmers.is_empty() {
         println!("- Confirmed by: {}", names.links(&confirmers)?);
     }
-    for (label, who) in not_counted(author, names)? {
-        println!("- {label}, not counted: {who}");
-    }
-    Ok(())
-}
-
-/// What engaged with `author` without counting: the keys, then the confirmations that
-/// are only counted.
-fn not_counted(author: &Author, names: &Names) -> Result<Vec<(&'static str, String)>> {
-    let mut not_counted = Vec::new();
     let uncounted = author.uncounted();
     if !uncounted.is_empty() {
-        not_counted.push(("Own group, or set aside by hand", names.links(&uncounted)?));
+        println!("- {UNCOUNTED}, not counted: {}", names.links(&uncounted)?);
     }
-    if author.outside > 0 {
-        let confirmations = format!("{} confirmations", author.outside);
-        not_counted.push(("Outside the network", confirmations));
-    }
-    Ok(not_counted)
+    Ok(())
 }
 
 struct Names {

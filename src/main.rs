@@ -43,7 +43,7 @@ struct Cli {
     seeds: PathBuf,
 
     /// Keys taken out by hand, one per line, or with `engagement` after the key to only
-    /// stop its engagement from counting
+    /// stop its engagement from counting, or `reports` to only take it off the reporters
     #[arg(long, global = true, default_value = "exclusions.txt")]
     exclusions: PathBuf,
 
@@ -59,7 +59,7 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Read about the keys whose turn it is: the network every day, then the keys it
-    /// engaged with, reported or follows
+    /// engaged with or follows
     Sync {
         /// Relay to ask about every key (repeatable)
         #[arg(long = "relay", default_values = DEFAULT_RELAYS)]

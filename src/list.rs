@@ -77,7 +77,7 @@ impl List {
         }
     }
 
-    /// What other keys do that earns a place on the list.
+    /// What other keys do with a work. It earns a place on every list but the reporters.
     pub fn actions(self) -> &'static [usize] {
         match self {
             List::Reporters => &[CONFIRMATION],
@@ -86,17 +86,16 @@ impl List {
         }
     }
 
-    /// The keys that count, as in "at least 2 independent keys of the network confirming
-    /// their reports".
-    pub fn counted(self, min_engagers: usize) -> String {
+    /// What the people on the list have in common, as in "12 of 40 article authors have...".
+    pub fn rule(self, min_engagers: usize) -> String {
         let keys = match min_engagers {
             1 => "1 key".to_owned(),
             n => format!("{n} independent keys"),
         };
         match self {
-            List::Reporters => format!("{keys} of the network confirming their reports"),
+            List::Reporters => "are a seed or on another list".to_owned(),
             _ => format!(
-                "{keys} of the network, from outside their own group, engaging with their {}",
+                "have at least {keys} of the network, from outside their own group, engaging with their {}",
                 self.plural()
             ),
         }

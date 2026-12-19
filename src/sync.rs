@@ -30,8 +30,8 @@ const TAG_VALUE_LIMIT: usize = 255;
 const AUTHORS_PER_REQUEST: usize = 200;
 const REQUESTS_PER_RELAY: usize = 8;
 const RELAYS_AT_ONCE: usize = 48;
-/// How many events a key, a work or a reported key brings back per request. Past that the
-/// request goes on without it, so a flood only costs the one that it is about.
+/// How many events a key or a work brings back per request. Past that the request goes on
+/// without it, so a flood only costs the one that it is about.
 const BUDGET: usize = 2_000;
 /// A relay of the command line that failed this many requests is left alone for the rest of the run.
 const FAILURES_ALLOWED: usize = 3;
@@ -181,7 +181,7 @@ fn entries(keys: &[PublicKey], step: Step, at: Timestamp) -> impl Iterator<Item 
     })
 }
 
-/// What each key, work or reported key that a request names brought back so far.
+/// What each key or work that a request names brought back so far.
 #[derive(Default)]
 struct Spent(HashMap<String, usize>);
 
@@ -300,7 +300,7 @@ pub async fn run(
     let mut unanswered = HashSet::new();
     loop {
         let (indexes, network) = Index::all(db, rules).await?;
-        let queue = Queue::new(db, follows, &indexes, &network, &rules.exclusions).await?;
+        let queue = Queue::new(db, follows, &network, &rules.exclusions).await?;
         sweep(db, &indexes, &network, &queue).await?;
         follows.sweep(&queue.members)?;
         journal.follow(&queue.members, Timestamp::now())?;
@@ -337,8 +337,6 @@ fn report(batch: &Batch, done: &[Entry], queue: &Queue, journal: &Journal, now: 
             let published = found(Step::Works).count();
             format!("{} candidates, {published} published a work", keys.len())
         }
-        Batch::Reported(keys) => format!("{} reported keys", keys.len()),
-        Batch::Reporters(keys) => format!("{} reporters", keys.len()),
     };
     let seconds = Timestamp::now().as_secs().saturating_sub(now.as_secs());
     eprintln!(
@@ -374,8 +372,6 @@ impl Run<'_> {
         match batch {
             Batch::Members(keys) => self.visit(keys, true, network, journal, now).await,
             Batch::Candidates(keys) => self.visit(keys, false, network, journal, now).await,
-            Batch::Reported(keys) => self.reports(keys, now).await,
-            Batch::Reporters(keys) => self.introductions(keys, now).await,
         }
     }
 
@@ -383,20 +379,6 @@ impl Run<'_> {
         let filters = latest([Kind::Metadata, Kind::RelayList], keys);
         Ok(match self.ask_all("relay lists", filters).await? {
             true => entries(keys, Step::Relays, now).collect(),
-            false => Vec::new(),
-        })
-    }
-
-    /// The reports of anyone on `keys`: a reporter is rarely part of the network, so its
-    /// reports cannot be asked of it.
-    async fn reports(&self, keys: &[PublicKey], now: Timestamp) -> Result<Vec<Entry>> {
-        let batches = keys.chunks(AUTHORS_PER_REQUEST);
-        let filters = batches.map(|batch| {
-            let reports = Filter::new().kind(Kind::Reporting);
-            reports.pubkeys(batch.iter().copied())
-        });
-        Ok(match self.ask_all("reports", filters.collect()).await? {
-            true => entries(keys, Step::Reports, now).collect(),
             false => Vec::new(),
         })
     }

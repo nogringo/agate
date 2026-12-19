@@ -61,9 +61,6 @@ struct Member {
     independent: usize,
     /// Keys that engaged without counting: not part of the network, or the member's own group.
     uncounted: usize,
-    /// Confirmations by keys outside the network, one per report and key.
-    #[serde(skip_serializing_if = "is_zero")]
-    outside: usize,
 }
 
 fn is_zero(count: &usize) -> bool {
@@ -120,8 +117,6 @@ struct Visit {
     /// How many of the candidates published a work.
     #[serde(skip_serializing_if = "is_zero")]
     published: usize,
-    #[serde(skip_serializing_if = "is_zero")]
-    reported: usize,
 }
 
 #[derive(Serialize)]
@@ -139,7 +134,7 @@ pub async fn run(
     out: &Path,
 ) -> Result<()> {
     let (indexes, network) = Index::all(db, rules).await?;
-    let queue = Queue::new(db, follows, &indexes, &network, &rules.exclusions).await?;
+    let queue = Queue::new(db, follows, &network, &rules.exclusions).await?;
     write(db, rules, &indexes, &queue, journal, out).await?;
     for index in &indexes {
         eprintln!(
@@ -235,10 +230,9 @@ async fn log(db: &NostrLmdb, rules: &Rules, queue: &Queue, journal: &Journal) ->
                 .collect(),
             candidates: candidates.clone().count(),
             published: candidates.filter(|entry| entry.found > 0).count(),
-            reported: done(Step::Reports).count(),
         };
         let keys = visit.members.len() + visit.joined.len();
-        (keys + visit.candidates + visit.reported > 0).then_some(visit)
+        (keys + visit.candidates > 0).then_some(visit)
     });
 
     let last = |key, step| journal.last(key, step).map(|entry| entry.at);
@@ -320,7 +314,6 @@ fn member(
         engagement,
         independent: author.independent,
         uncounted: author.uncounted().len(),
-        outside: author.outside,
     })
 }
 

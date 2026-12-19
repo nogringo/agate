@@ -27,8 +27,6 @@ pub enum Step {
     History,
     /// Its works, and what the network did with them.
     Works,
-    /// Who else reported it.
-    Reports,
     /// It became part of the network, or stopped being part of it.
     Joined,
     Left,
@@ -39,7 +37,7 @@ pub struct Entry {
     pub at: Timestamp,
     pub key: PublicKey,
     pub step: Step,
-    /// How many works or reports there were.
+    /// How many works there were.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub found: usize,
 }

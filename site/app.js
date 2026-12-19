@@ -8,7 +8,7 @@ const LISTS = [
   { id: "repos", title: "Git developers", one: "Git developer", who: "Developer", work: "repository", works: "repositories" },
   { id: "wiki", title: "Wiki authors", one: "Wiki author", who: "Author", work: "wiki article", works: "wiki articles" },
   { id: "apps", title: "App developers", one: "App developer", who: "Developer", work: "app", works: "apps" },
-  { id: "reports", title: "Reporters", one: "Reporter", who: "Reporter", work: "report", works: "reports", engaged: "confirmed", counted: "of the network confirming their reports" },
+  { id: "reports", title: "Reporters", one: "Reporter", who: "Reporter", work: "report", works: "reports", engaged: "confirmed", ofTheNetwork: true },
 ];
 // Same order as ACTIONS in src/index.rs.
 const ACTIONS = [
@@ -38,9 +38,12 @@ const people = new Map();
 let journal = null;
 // When each key of the network was last read.
 const lastRead = new Map();
-// What was decided by hand: keys taken out, and keys whose engagement no longer counts.
+// What was decided by hand: keys taken out, keys whose engagement no longer counts, and
+// keys that are no longer reporters.
 const excluded = new Set();
 const unheardKeys = new Set();
+const unreliableReporters = new Set();
+const seedKeys = new Set();
 const numbers = new Intl.NumberFormat("en");
 const dates = new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "short", year: "numeric" });
 const times = new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
@@ -117,7 +120,6 @@ function member(list, keys, raw, listed) {
     counts: ACTIONS.map((_, action) => engagers.filter((e) => e.actions.has(action)).length),
     independent: raw.independent ?? 0,
     uncounted: raw.uncounted ?? 0,
-    outside: raw.outside ?? 0,
     latest: raw.engagement.at(-1)?.at ?? 0,
   };
   (listed ? made.person.on : made.person.off).set(list.id, made);
@@ -145,9 +147,12 @@ async function load() {
     const keys = data.keys.map(person);
     list.members = data.members.map((raw) => member(list, keys, raw, true));
     list.unlisted = (data.unlisted ?? []).map((raw) => member(list, keys, raw, false));
-    list.state = { min: data.min_engagers, sort: "keys", actions: new Set(), limit: PAGE };
+    list.floor = list.ofTheNetwork ? 0 : data.min_engagers;
+    list.state = { min: list.floor, sort: "keys", actions: new Set(), limit: PAGE };
+    for (const key of data.seeds ?? []) seedKeys.add(key);
     for (const key of data.exclusions?.keys ?? []) excluded.add(key);
     for (const key of data.exclusions?.engagement ?? []) unheardKeys.add(key);
+    for (const key of data.exclusions?.reports ?? []) unreliableReporters.add(key);
   });
   if (log) {
     const keys = log.keys.map(person);
@@ -182,7 +187,7 @@ function identity(who) {
 
 function strip(made, most) {
   const bar = h("span", { class: "strip", role: "img", "aria-label": breakdown(made.counts), title: breakdown(made.counts) });
-  bar.style.width = `${Math.max(6, Math.sqrt(made.engagers.length / most) * 100)}%`;
+  if (made.engagers.length) bar.style.width = `${Math.max(6, Math.sqrt(made.engagers.length / most) * 100)}%`;
   made.counts.forEach((n, action) => {
     if (!n) return;
     const part = h("span", { class: `a${action}` });
@@ -209,12 +214,14 @@ function listView(list) {
   if (!data) {
     return [intro, h("p", { class: "notice" }, "The data for this list is missing. Run ", h("code", {}, "agate site"), " to build it.")];
   }
-  const floor = data.min_engagers > 1 ? `at least ${fmt(data.min_engagers)} independent keys` : "at least one key";
+  const asked = data.min_engagers > 1 ? `at least ${fmt(data.min_engagers)} independent keys` : "at least one key";
   intro.append(
     h(
       "p",
       { class: "lede" },
-      `${count(members.length, "person has", "people have")} ${floor} ${list.counted ?? "of the network, from outside their own group, engaging with their work"}.`,
+      list.ofTheNetwork
+        ? `${count(members.length, "key", "keys")} of the network, a seed or a key on another list, reported someone. The reports that others confirmed are shown, but no one needs a confirmation to be here.`
+        : `${count(members.length, "person has", "people have")} ${asked} of the network, from outside their own group, engaging with their work.`,
       list.unlisted.length > 0 && ` ${count(list.unlisted.length, "more has", "more have")} too few of them: look a key up to see what it lacks.`,
     ),
   );
@@ -292,7 +299,8 @@ function listView(list) {
     });
     return control;
   };
-  const floors = [1, 2, 3, 5, 10, 20].filter((n) => n > data.min_engagers && n <= most);
+  const floors = [1, 2, 3, 5, 10, 20].filter((n) => n > list.floor && n <= most);
+  const atLeast = (n) => (n ? `${count(n, "key", "keys")} or more` : "any number of keys");
   const sorts = Object.entries(SORTS).map(([id, sort]) => [id, typeof sort.name === "string" ? sort.name : sort.name(list)]);
 
   draw();
@@ -305,7 +313,7 @@ function listView(list) {
       h(
         "div",
         { class: "picks" },
-        h("label", {}, "Engaged by ", select("min", [data.min_engagers, ...floors].map((n) => [n, `${count(n, "key", "keys")} or more`]))),
+        h("label", {}, "Engaged by ", select("min", [list.floor, ...floors].map((n) => [n, atLeast(n)]))),
         h("label", {}, "Sort by ", select("sort", sorts)),
       ),
     ),
@@ -405,16 +413,15 @@ function membership(made) {
         ),
         chained && h("p", { class: "caption" }, "Two keys are independent when the seeds reach each of them by its own chain of engagement, and the two chains share no key."),
         made.uncounted > 0 && h("p", { class: "caption" }, `Not counted: ${count(made.uncounted, "key", "keys")} that are part of the network only through them, or that were set aside by hand.`),
-        made.outside > 0 && h("p", { class: "caption" }, `Not counted: ${count(made.outside, "confirmation", "confirmations")} from keys that are not part of the network.`),
         h(
           "ul",
           { class: "legend" },
           made.counts.map((n, action) => n > 0 && h("li", { class: `a${action}` }, h("span", { class: "swatch" }), `${fmt(n)} ${ACTIONS[action].did}`)),
         ),
-        h("p", { class: "caption" }, "One band per key, the first to engage on the outside. Select a band to find its key below."),
+        engagers.length > 0 && h("p", { class: "caption" }, "One band per key, the first to engage on the outside. Select a band to find its key below."),
       ),
     ),
-    h("h3", {}, "Who engaged"),
+    engagers.length > 0 && h("h3", {}, "Who engaged"),
     h(
       "ol",
       { class: "engagers" },
@@ -483,16 +490,22 @@ function engagedWith(who) {
 
 function verdict(who) {
   const on = [...who.on.values()];
-  const unheard = unheardKeys.has(who.pubkey) ? " Its engagement was set aside by hand: it counts for no one." : "";
-  if (on.length === 1) return `On the ${on[0].list.title.toLowerCase()} list.${unheard}`;
-  if (on.length) return `On ${on.length} lists: ${sentence(on.map((made) => made.list.title.toLowerCase()))}.${unheard}`;
+  const byHand = [
+    seedKeys.has(who.pubkey) && " It is one of the seeds, which the network starts from.",
+    unheardKeys.has(who.pubkey) && " Its engagement was set aside by hand: it counts for no one.",
+    unreliableReporters.has(who.pubkey) && " It was taken off the reporters by hand.",
+  ]
+    .filter(Boolean)
+    .join("");
+  if (on.length === 1) return `On the ${on[0].list.title.toLowerCase()} list.${byHand}`;
+  if (on.length) return `On ${on.length} lists: ${sentence(on.map((made) => made.list.title.toLowerCase()))}.${byHand}`;
   if (excluded.has(who.pubkey)) return "Taken out by hand. This key is on no list, and its engagement counts for no one.";
   if (who.off.size) {
-    const had = [...who.off.values()].map(({ list }) => `${list.engaged ?? "engaged with"} its ${list.works}`);
-    return `Not on a list. Too few independent keys of the network ${sentence(had)} so far: the count is below. Unknown is not a no.`;
+    const had = [...who.off.values()].map(({ list }) => `its ${list.works}`);
+    return `Not on a list. Too few independent keys of the network engaged with ${sentence(had)} so far: the count is below. Unknown is not a no.`;
   }
   if (who.gave.length) return `Not on a list. This key is here because it ${engagedWith(who)}. Unknown is not a no.`;
-  return "Unknown. This key is on no list. Unknown is not a no: it only means that no key of the network was seen engaging with an article, a spec, a theme, a repository, a wiki article or an app from this key, or confirming one of its reports.";
+  return "Unknown. This key is on no list. Unknown is not a no: it only means that no key of the network was seen engaging with an article, a spec, a theme, a repository, a wiki article or an app from this key.";
 }
 
 function freshness(who) {
@@ -514,12 +527,11 @@ function names(keys) {
   return links.flatMap((link, i) => (i ? [i === links.length - 1 ? " and " : ", ", link] : [link]));
 }
 
-function visitLines({ at, members, joined, candidates = 0, published = 0, reported = 0 }) {
+function visitLines({ at, members, joined, candidates = 0, published = 0 }) {
   return [
     members.length > 0 && ["Read what ", names(members), " did"],
     joined.length > 0 && [names(joined), " joined the network"],
     candidates > 0 && [`Checked ${count(candidates, "candidate", "candidates")}, ${fmt(published)} published a work`],
-    reported > 0 && [`Looked for other reports on ${count(reported, "reported key", "reported keys")}`],
   ]
     .filter(Boolean)
     .map((line) => h("li", { class: "visit" }, h("span", { class: "stamp" }, day(at, times)), h("span", {}, line.flat())));
@@ -704,9 +716,10 @@ if (await load()) {
   const least = data?.min_engagers > 1 ? `${fmt(data.min_engagers)} keys of the network, reached by chains of engagement that share no key,` : "one key of the network";
   foot.append(
     h("p", {}, "A key is either on a list or unknown, and unknown is not a no. Every membership rests on signed Nostr events: follow a proof link to read one."),
-    ...(seeds.length ? [h("p", {}, "The network is ", links(seeds), ` and the keys on the lists, reporters aside. Only its engagement counts: a key gets on a list once ${least} engaged with its work.`)] : []),
+    ...(seeds.length ? [h("p", {}, "The network is ", links(seeds), ` and the keys on the lists. Only its engagement counts: a key gets on a list once ${least} engaged with its work. The reporters are the keys of the network that reported someone.`)] : []),
     ...(excluded.size ? [h("p", {}, "Taken out by hand, with what only they brought in: ", links(excluded), ".")] : []),
     ...(unheardKeys.size ? [h("p", {}, "Still listed, but their engagement was set aside by hand: ", links(unheardKeys), ".")] : []),
+    ...(unreliableReporters.size ? [h("p", {}, "Taken off the reporters by hand: ", links(unreliableReporters), ".")] : []),
     h("p", {}, "Built on ", day(built), " from events seen on Nostr relays."),
   );
   render();

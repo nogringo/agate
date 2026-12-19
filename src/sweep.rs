@@ -13,7 +13,7 @@ use crate::store::scan;
 const IDS_PER_REQUEST: usize = 500;
 
 /// Deletes what proves nothing. What stays is what the network signed, the works it engaged
-/// with, the reports on the keys it reported, and who all of these people are.
+/// with, and who all of these people are.
 pub async fn sweep(
     db: &NostrLmdb,
     indexes: &[Index],
@@ -31,9 +31,7 @@ pub async fn sweep(
 
     let mut useless = Vec::new();
     let people = Filter::new().kinds([Kind::Metadata, Kind::RelayList]);
-    let shown = |key: &PublicKey| {
-        network.contains(key) || queue.engaged.contains(key) || queue.reporters.contains(key)
-    };
+    let shown = |key: &PublicKey| network.contains(key) || queue.engaged.contains(key);
     let mut sort = |event: &Event, useful: bool| {
         if !useful {
             useless.push(event.id);
@@ -42,18 +40,9 @@ pub async fn sweep(
     scan(db, people, |event| sort(&event, shown(&event.pubkey))).await?;
     for list in List::ALL {
         let judge = |event: Event| {
-            let of_the_network = network.contains(&event.pubkey);
-            let useful = of_the_network
-                || match list {
-                    List::Reporters => {
-                        let mut reported = event.tags.public_keys();
-                        reported.any(|key| queue.reported.contains(&key))
-                    }
-                    _ => event
-                        .coordinate()
-                        .is_some_and(|work| engaged_with.contains(&work)),
-                };
-            sort(&event, useful);
+            let work = event.coordinate();
+            let engaged = work.is_some_and(|work| engaged_with.contains(&work));
+            sort(&event, network.contains(&event.pubkey) || engaged);
         };
         scan(db, Filter::new().kind(list.kind()), judge).await?;
     }

@@ -6,8 +6,8 @@ use nostr_sdk::prelude::*;
 use crate::exclusions::Exclusions;
 
 /// The seeds and the keys on the lists. Only their engagement counts, and it carries trust
-/// one way, from the key that engages to the author. Reporters are not part of it: reports
-/// cost nothing.
+/// one way, from the key that engages to the author. Reports add no one to it: they cost
+/// nothing.
 pub struct Network {
     /// The keys of the network, and those that it is one engagement or more away from.
     positions: HashMap<PublicKey, usize>,
