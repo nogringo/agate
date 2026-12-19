@@ -102,15 +102,6 @@ impl List {
         }
     }
 
-    /// The keys that do not count. A report that a key outside the network confirms only
-    /// keeps a count of it.
-    pub fn set_aside(self) -> &'static str {
-        match self {
-            List::Reporters => "Own group",
-            _ => "Not in the network, or own group",
-        }
-    }
-
     /// Where a human can read the work. For a report it is the profile of the key reported.
     pub fn url(self, work: &Coordinate) -> Result<String> {
         if self == List::Reporters {

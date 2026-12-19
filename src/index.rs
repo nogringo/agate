@@ -135,10 +135,9 @@ pub struct Index {
 impl Index {
     /// One index per list, in the order of `List::ALL`. They are built together because
     /// the network that the seeds reach runs across every list.
-    pub async fn all(db: &NostrLmdb, rules: &Rules) -> Result<Vec<Self>> {
-        let (mut indexes, network) = Self::load(db, &rules.seeds, &rules.exclusions).await?;
+    pub async fn all(db: &NostrLmdb, rules: &Rules) -> Result<(Vec<Self>, Network)> {
+        let (mut indexes, network) = Self::load(db, rules).await?;
         for index in &mut indexes {
-            index.min_engagers = rules.min_engagers;
             let excluded = &rules.exclusions.keys;
             index.authors.retain(|pubkey, _| !excluded.contains(pubkey));
         }
@@ -152,7 +151,7 @@ impl Index {
                 author.independent = support.independent;
             }
         }
-        Ok(indexes)
+        Ok((indexes, network))
     }
 
     /// Who engaged with whose work, the engager first. A report costs nothing and anyone can
@@ -169,7 +168,7 @@ impl Index {
     }
 
     pub async fn build(db: &NostrLmdb, list: List, rules: &Rules) -> Result<Self> {
-        let indexes = Self::all(db, rules).await?;
+        let (indexes, _) = Self::all(db, rules).await?;
         Ok(indexes
             .into_iter()
             .find(|index| index.list == list)
@@ -180,16 +179,12 @@ impl Index {
     /// draws from the seeds. Each kind of event is read once for all the lists, and only
     /// what the lists show is kept. The reports come last: which ones are kept depends on
     /// the network, and they add nothing to it.
-    pub async fn load(
-        db: &NostrLmdb,
-        seeds: &[PublicKey],
-        exclusions: &Exclusions,
-    ) -> Result<(Vec<Self>, Network)> {
+    async fn load(db: &NostrLmdb, rules: &Rules) -> Result<(Vec<Self>, Network)> {
         let mut indexes: Vec<Self> = List::ALL
             .into_iter()
             .map(|list| Self {
                 list,
-                min_engagers: 0,
+                min_engagers: rules.min_engagers,
                 ids: HashMap::new(),
                 authors: BTreeMap::new(),
                 events: [0; ACTIONS.len()],
@@ -218,7 +213,8 @@ impl Index {
             scan(db, Filter::new().kind(kind), credit).await?;
         }
 
-        let network = Network::new(seeds, Self::ties(&indexes), exclusions);
+        let ties = Self::ties(&indexes);
+        let network = Network::new(&rules.seeds, ties, &rules.exclusions, rules.min_engagers);
         for index in indexes.iter_mut().filter(reports) {
             index.load_reports(db, &network).await?;
         }
@@ -414,13 +410,16 @@ fn said(action: usize, signed: &Event) -> String {
     };
     match action {
         ISSUE | PULL_REQUEST => subject().unwrap_or_else(|| signed.content.clone()),
-        PATCH => {
-            let mut lines = signed.content.lines();
-            let line = lines.find_map(|line| line.strip_prefix("Subject: "));
-            line.unwrap_or_default().to_owned()
-        }
+        PATCH => patch_subject(&signed.content)
+            .unwrap_or_default()
+            .to_owned(),
         _ => signed.content.clone(),
     }
+}
+
+pub fn patch_subject(patch: &str) -> Option<&str> {
+    let mut lines = patch.lines();
+    lines.find_map(|line| line.strip_prefix("Subject: "))
 }
 
 /// What is kept of a report, once for each key it reports.
@@ -538,7 +537,7 @@ mod tests {
             db.save_event(event).await?;
         }
 
-        let (lists, _) = Index::load(&db, &[], &Exclusions::default()).await?;
+        let (lists, _) = Index::load(&db, &rules(&[], 1)).await?;
         let of = |list| lists.iter().find(|index| index.list == list).unwrap();
         let themes = of(List::Themes);
         assert_eq!(themes.authors.len(), 1);
@@ -588,7 +587,7 @@ mod tests {
             db.save_event(event).await?;
         }
 
-        let (lists, _) = Index::load(&db, &[], &Exclusions::default()).await?;
+        let (lists, _) = Index::load(&db, &rules(&[], 1)).await?;
         let of = |list| lists.iter().find(|index| index.list == list).unwrap();
         let repos = of(List::Repos);
         let developer = &repos.authors[&maintainer.public_key()];
@@ -774,12 +773,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn asks_for_two_keys_that_do_not_hang_on_the_same_one() -> Result<()> {
+    async fn counts_only_the_seeds_and_the_keys_on_a_list() -> Result<()> {
         let [seed, other_seed, ann, bob, fan, carl, dora] =
             std::array::from_fn(|_| Keys::generate());
         let [by_ann, by_bob, by_fan, by_carl] =
             [theme(&ann)?, theme(&bob)?, theme(&fan)?, theme(&carl)?];
-        // The network runs across the lists: Dora is reached through an article.
         let by_dora = EventBuilder::new(List::Articles.kind(), "")
             .tag(Tag::identifier("why"))
             .finalize(&dora)?;
@@ -788,7 +786,7 @@ mod tests {
             like(&other_seed, &by_ann)?,
             like(&seed, &by_bob)?,
             like(&ann, &by_bob)?,
-            // Ann alone brought the fan and Dora in, so the three of them count as one.
+            // Ann alone engaged with the fan and Dora, which brings neither of them in.
             like(&ann, &by_fan)?,
             like(&ann, &by_dora)?,
             like(&ann, &by_carl)?,
@@ -804,8 +802,9 @@ mod tests {
             keys(themes.members()),
             BTreeSet::from([ann.public_key(), bob.public_key()])
         );
+        // The fan and Dora are on no list themselves, so only Ann counts for Carl.
         let left_out = &themes.authors[&carl.public_key()];
-        assert_eq!(left_out.engagers().len(), 3);
+        assert_eq!(left_out.engagers(), BTreeSet::from([ann.public_key()]));
         assert_eq!(left_out.independent, 1);
         assert_eq!(keys(themes.left_out()), BTreeSet::from([carl.public_key()]));
         // A single key that counts is not enough to be left out, and still falls short.

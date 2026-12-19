@@ -58,7 +58,7 @@ pub async fn run(db: &NostrLmdb, list: List, rules: &Rules, limit: Option<usize>
             by_action.collect::<Vec<_>>().join(", "),
         );
         works(author, list)?;
-        engagement(author, list, &names)?;
+        engagement(author, &names)?;
     }
 
     if !left_out.is_empty() {
@@ -68,7 +68,7 @@ pub async fn run(db: &NostrLmdb, list: List, rules: &Rules, limit: Option<usize>
             left_out.len(),
         );
         for (pubkey, author) in &left_out {
-            let uncounted: Vec<String> = not_counted(author, list, &names)?
+            let uncounted: Vec<String> = not_counted(author, &names)?
                 .iter()
                 .map(|(label, who)| format!(" {label}: {who}."))
                 .collect();
@@ -113,7 +113,7 @@ fn works(author: &Author, list: List) -> Result<()> {
     Ok(())
 }
 
-fn engagement(author: &Author, list: List, names: &Names) -> Result<()> {
+fn engagement(author: &Author, names: &Names) -> Result<()> {
     println!("\n### Engagement\n");
     let written = [
         (ISSUE, "opened an issue"),
@@ -157,7 +157,7 @@ fn engagement(author: &Author, list: List, names: &Names) -> Result<()> {
     if !confirmers.is_empty() {
         println!("- Confirmed by: {}", names.links(&confirmers)?);
     }
-    for (label, who) in not_counted(author, list, names)? {
+    for (label, who) in not_counted(author, names)? {
         println!("- {label}, not counted: {who}");
     }
     Ok(())
@@ -165,11 +165,11 @@ fn engagement(author: &Author, list: List, names: &Names) -> Result<()> {
 
 /// What engaged with `author` without counting: the keys, then the confirmations that
 /// are only counted.
-fn not_counted(author: &Author, list: List, names: &Names) -> Result<Vec<(&'static str, String)>> {
+fn not_counted(author: &Author, names: &Names) -> Result<Vec<(&'static str, String)>> {
     let mut not_counted = Vec::new();
     let uncounted = author.uncounted();
     if !uncounted.is_empty() {
-        not_counted.push((list.set_aside(), names.links(&uncounted)?));
+        not_counted.push(("Own group, or set aside by hand", names.links(&uncounted)?));
     }
     if author.outside > 0 {
         let confirmations = format!("{} confirmations", author.outside);

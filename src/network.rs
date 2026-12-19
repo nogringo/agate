@@ -5,10 +5,11 @@ use nostr_sdk::prelude::*;
 
 use crate::exclusions::Exclusions;
 
-/// Who engaged with whose work, across every list. Engagement carries trust one way, from
-/// the key that engages to the author: the network is every key the seeds reach that way.
+/// The seeds and the keys on the lists. Only their engagement counts, and it carries trust
+/// one way, from the key that engages to the author. Reporters are not part of it: reports
+/// cost nothing.
 pub struct Network {
-    /// Only the keys of the network.
+    /// The keys of the network, and those that it is one engagement or more away from.
     positions: HashMap<PublicKey, usize>,
     graph: Graph,
     /// Keys whose engagement counts for no one, wherever they stand.
@@ -26,11 +27,13 @@ pub struct Support {
 }
 
 impl Network {
-    /// Each tie names the key that engaged, then the author of the work.
+    /// Each tie names the key that engaged, then the author of the work. An author gets in
+    /// once `least` independent keys of the network engaged with it.
     pub fn new(
         seeds: &[PublicKey],
         ties: impl IntoIterator<Item = [PublicKey; 2]>,
         exclusions: &Exclusions,
+        least: usize,
     ) -> Self {
         let unheard: BTreeSet<PublicKey> = exclusions
             .keys
@@ -58,13 +61,15 @@ impl Network {
         }
 
         let authors = |key| engaged_with.get(key).into_iter().flatten();
-        let graph = Graph {
+        let mut graph = Graph {
             next: keys
                 .iter()
                 .map(|key| authors(key).map(|author| positions[author]).collect())
                 .collect(),
             seeds: seeds.iter().map(|seed| positions[seed]).collect(),
+            inside: keys.iter().map(|key| seeds.contains(key)).collect(),
         };
+        graph.let_in(least);
         Self {
             positions,
             graph,
@@ -73,13 +78,21 @@ impl Network {
     }
 
     pub fn keys(&self) -> impl Iterator<Item = &PublicKey> {
-        self.positions.keys()
+        let inside = |at: &usize| self.graph.inside[*at];
+        let keys = self.positions.iter().filter(move |(_, at)| inside(at));
+        keys.map(|(key, _)| key)
+    }
+
+    pub fn contains(&self, key: &PublicKey) -> bool {
+        self.positions
+            .get(key)
+            .is_some_and(|at| self.graph.inside[*at])
     }
 
     /// Whether the engagement of `key` counts for someone: it belongs to the network and
     /// was not silenced by hand.
     pub fn hears(&self, key: &PublicKey) -> bool {
-        self.positions.contains_key(key) && !self.unheard.contains(key)
+        self.contains(key) && !self.unheard.contains(key)
     }
 
     /// Sorts the keys that engaged with `author`, and counts up to `most` independent ones.
@@ -91,8 +104,8 @@ impl Network {
     ) -> Support {
         let heard: Vec<(PublicKey, usize)> = engagers
             .iter()
-            .filter(|key| !self.unheard.contains(key))
-            .filter_map(|key| Some((*key, *self.positions.get(key)?)))
+            .filter(|key| self.hears(key))
+            .map(|key| (*key, self.positions[key]))
             .collect();
         if heard.is_empty() {
             return Support::default();
@@ -125,15 +138,45 @@ struct Graph {
     /// Per key, the authors whose work it engaged with.
     next: Vec<Vec<usize>>,
     seeds: Vec<usize>,
+    /// Per key, whether it is part of the network: chains only go through such keys.
+    inside: Vec<bool>,
 }
 
 impl Graph {
+    /// Lets in every key that `least` independent keys inside engaged with, until no other
+    /// key earns it. The order does not matter: a key that gets in only adds chains.
+    fn let_in(&mut self, least: usize) {
+        let mut engagers = vec![Vec::new(); self.next.len()];
+        for (key, authors) in self.next.iter().enumerate() {
+            for &author in authors {
+                engagers[author].push(key);
+            }
+        }
+        loop {
+            let earned = |key: &usize| {
+                let mut ends = vec![false; self.next.len()];
+                let heard = engagers[*key].iter().filter(|key| self.inside[**key]);
+                let heard = heard.map(|key| ends[*key] = true).count();
+                heard >= least && self.independent(*key, &ends, least) >= least
+            };
+            let outside = (0..self.next.len()).filter(|key| !self.inside[*key]);
+            let earned: Vec<usize> = outside.filter(earned).collect();
+            if earned.is_empty() {
+                return;
+            }
+            for key in earned {
+                self.inside[key] = true;
+            }
+        }
+    }
+
     /// The keys that the seeds reach without going through `without`.
     fn reached(&self, without: usize) -> Vec<bool> {
         let mut reached = vec![false; self.next.len()];
         let mut todo = self.seeds.clone();
         while let Some(key) = todo.pop() {
-            if key != without && !std::mem::replace(&mut reached[key], true) {
+            let open = key != without && self.inside[key];
+            if open && !std::mem::replace(&mut reached[key], true) {
                 todo.extend(&self.next[key]);
             }
         }
@@ -208,7 +251,8 @@ impl Chains<'_> {
                 break;
             }
             for &to in &self.graph.next[key] {
-                if to != self.without && self.before[to] != key {
+                let open = to != self.without && self.graph.inside[to];
+                if open && self.before[to] != key {
                     go(arriving(to));
                 }
             }
@@ -259,6 +303,7 @@ mod tests {
                 .map(|nodes| nodes.into_iter().collect())
                 .collect(),
             seeds: seeds.to_vec(),
+            inside: vec![true; count],
         }
     }
 
@@ -392,6 +437,33 @@ mod tests {
     }
 
     #[test]
+    fn lets_in_a_key_once_enough_keys_already_inside_engaged_with_it() {
+        let [seed, other_seed, ann, bob, carl, fan, dora] =
+            std::array::from_fn(|_| Keys::generate().public_key());
+        let ties = [
+            [seed, ann],
+            [other_seed, ann],
+            // Ann has to get in before Bob does, and Bob before Carl does.
+            [ann, bob],
+            [other_seed, bob],
+            [bob, carl],
+            [seed, carl],
+            // One key is not enough, so the fan does not count for Dora.
+            [ann, fan],
+            [fan, dora],
+            [bob, dora],
+        ];
+        let inside = |least| {
+            let network = Network::new(&[seed, other_seed], ties, &Exclusions::default(), least);
+            network.keys().copied().collect::<BTreeSet<_>>()
+        };
+        let mut listed = BTreeSet::from([seed, other_seed, ann, bob, carl]);
+        assert_eq!(inside(2), listed);
+        listed.extend([fan, dora]);
+        assert_eq!(inside(1), listed);
+    }
+
+    #[test]
     fn takes_out_an_excluded_key_with_all_that_hangs_on_it() {
         let [seed, other_seed, ann, bob, seller, bought] =
             std::array::from_fn(|_| Keys::generate().public_key());
@@ -409,7 +481,7 @@ mod tests {
             engaged.map(|tie| tie[0]).collect()
         };
         let support = |exclusions: &Exclusions, author: PublicKey| {
-            let network = Network::new(&[seed, other_seed], ties, exclusions);
+            let network = Network::new(&[seed, other_seed], ties, exclusions, 2);
             network.support(&author, &engagers(author), 2)
         };
 

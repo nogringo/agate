@@ -18,7 +18,7 @@ Each list gathers the keys behind one such action:
 - People who engage with their work: comments, reactions, zaps, issues, patches.
 - Reporters, the way in for the many people who only read.
 
-Spammers stay away from these actions, and their low volume shows it. Once a list is worth something they will come, so a key earns its place: two keys that already belong to the network, from outside its own group and independent of each other, must engage with its work, or confirm its reports.
+Spammers stay away from these actions, and their low volume shows it. Once a list is worth something they will come, so a key earns its place: two keys that already belong to the network, from outside its own group and independent of each other, must engage with its work, or confirm its reports. The network is the seeds and the keys on the lists, and no other key counts.
 
 Around each list, a halo gathers the keys that several of its members follow, for the people who only post notes.
 
@@ -30,7 +30,7 @@ Every membership rests on signed events: the article, the comments of others, th
 
 No rule keeps out someone who pays for engagement. Checking every key at the door would bring back the problem Agate is there to solve: the stranger waits. So keys get on a list on their own, and a human only takes keys out.
 
-A key that is taken out leaves every list, with every key that the seeds reached only through it. A key that keeps bringing such keys in can stay on its list while its engagement stops counting: writing good articles and choosing well who to engage with are two different things.
+A key that is taken out leaves every list, with every key that needed it to get in. A key that keeps bringing such keys in can stay on its list while its engagement stops counting: writing good articles and choosing well who to engage with are two different things.
 
 The exclusions are published with the seeds, so anyone can still build the lists again and check them.
 
@@ -46,10 +46,10 @@ Agate does not replace a follow-based web of trust: keep yours for the home feed
 
 The first step is the article authors list: build it, read it by hand, and measure how many legitimate comments a web of trust hides compared with Agate.
 
-A first draft of that list can be built today, and one of every other list with `--list`: `specs`, `themes`, `repos`, `wiki`, `apps` and `reporters`. The lists start from seeds, a few keys you choose: write them in `seeds.txt`, one npub or hex key per line, before the first `sync`.
+A first draft of that list can be built today, and one of every other list with `--list`: `specs`, `themes`, `repos`, `wiki`, `apps` and `reporters`. The lists start from seeds, a few keys you choose: write them in `seeds.txt`, one npub or hex key per line, before the first `sync`. Choose people who comment, react and zap a lot: a seed is worth what it engages with, not how well known it is.
 
 ```sh
-cargo run --release -- sync --days 30
+cargo run --release -- sync --minutes 30
 cargo run --release -- authors
 cargo run --release -- review > review.md
 cargo run --release -- authors --list specs
@@ -61,50 +61,55 @@ cargo run --release -- authors --list apps
 cargo run --release -- authors --list reporters
 ```
 
-`sync` crawls from the seeds into a local store, the way a search engine goes from page to page. It never asks a relay for everything of a kind: anyone can publish an article or a report, so what a relay holds grows with what spammers send it. Every request names keys that the seeds reach, or their works.
+`sync` reads about a few keys at a time, writes down what it read in a journal, and chooses the next ones. It stops when every key was read recently, or after `--minutes`, and the next one goes on from there. A `sync` that is cut short only loses the keys it was reading. It never asks a relay for everything of a kind: anyone can publish an article or a report, so what a relay holds grows with what spammers send it. Every key it reads about comes from what a key of the network signed.
 
-For each key of the network, `sync` asks what the key signed. Its works: articles (`kind:30023`), specs (`kind:30817`), themes (`kind:36767`), git repositories (`kind:30617`), wiki articles (`kind:30818`) and apps (`kind:32267`). Its reports (`kind:1984`). And what it did with the works of others: NIP-22 comments, reactions that carry a `k` tag, the issues, patches and pull requests it sent to a repository (NIP-34), and the zaps it sent. A zap receipt is signed by the wallet service, so it is asked for by the `P` tag that names the sender, and it counts for the key that signed the zap request inside. Most zaps go to notes: such a receipt is not stored. The authors that this engagement names are followed in turn, one step further from the seeds each round. A sync stops after ten rounds, and the next one takes over.
+It takes the keys in this order:
 
-The rest cannot be asked of the key that did it, so `sync` asks for it by work, for the works of the keys it follows: `kind:1` notes that reference a work, reactions without a `k` tag, and zap receipts that do not name their sender. In the same way, `sync` asks for every report on the keys that the network reported, since most reporters are not part of the network.
+1. The keys of the network, every day: what they signed since the last visit, and what the rest of the network did with their works. Their relays (`kind:10002`) and who they follow (`kind:3`) are read every week, and their whole history every month.
+2. The authors that the network engaged with and that are on no list yet, every day: they are the closest to one.
+3. The keys that the network reported, every week: who else reported them, since most reporters are not part of the network. Then the profiles of the listed reporters.
+4. The keys that the network follows, the most followed first: every week for those who published a work, every month for the others. Being followed only gets a key read. It never counts for a list.
+
+What a key of the network signed is its works: articles (`kind:30023`), specs (`kind:30817`), themes (`kind:36767`), git repositories (`kind:30617`), wiki articles (`kind:30818`) and apps (`kind:32267`). Its reports (`kind:1984`). And what it did with the works of others: NIP-22 comments, reactions that carry a `k` tag, the issues, patches and pull requests it sent to a repository (NIP-34), and the zaps it sent. A zap receipt is signed by the wallet service, so it is asked for by the `P` tag that names the sender, and it counts for the key that signed the zap request inside. Of the keys outside the network, `sync` only asks for the works.
+
+Nothing sets a `kind:1` reply or a reaction without a `k` tag apart from the rest of what a key wrote, so `sync` asks for them by work, and only for those that a key of the network signed. Zap receipts that do not name their sender are asked for by work too.
 
 Each key, each work and each reported key brings back at most 2,000 events per request: past that, the request goes on without it. A flood only costs the key or the work that it is about.
 
-`sync` asks a few relays about every key it follows, `--relay` to choose them, then follows the outbox model (NIP-65): it reads the relay list (`kind:10002`) of each of these keys, asks the write relays of the key for what it signed, and the read relays of each author for the replies and the zaps. Only the keys it follows send it to a relay. An author who publishes on none of the first relays is found as soon as a key of the network engaged with its work. The relays shared by the most keys are asked first, and a key is left alone once three of its relays answered. `--no-outbox` keeps to the first relays.
+`sync` asks a few relays about every key, `--relay` to choose them, then follows the outbox model (NIP-65): it asks the write relays of a key for what it signed, and its read relays for what the network did with its works. The relays shared by the most keys are asked first, and a key is left alone once three of its relays answered. `--no-outbox` keeps to the first relays.
 
-The store holds what the seeds reach, and nothing of a key that was taken out by hand comes in after that. With new seeds, the next `sync` follows them through their whole history.
+A relay that refuses a request, goes silent or drops the connection is named in the output, and a `--relay` relay is left alone after three failed requests. A key that none of the `--relay` relays answered about waits for the next `sync`. `sync` ends with an error when all of these relays are left alone, or when the store cannot take an event. Only one `sync` runs on a store at a time.
 
-The first `sync` goes back through the whole history, or through the last `--days` days. It writes down what it covered in `sync.json`, next to the store, and the next ones only ask for what came since, with a day of margin: only the keys and the works met for the first time get their history asked for. A relay that failed is asked again from the last sync it answered. `--full` asks for everything again, and so does a `--days` that reaches further back than the last sync.
+The store only holds what proves something: what the network signed, the works it engaged with, the reports on the keys it reported, and the profiles and the relay lists of these people. The rest is deleted after each batch of keys. The text of a work or of a patch is not stored, only its tags and its id, so ask a relay for the event to read it or to check its signature.
 
-A relay that refuses a request, goes silent or drops the connection is named in the output, and a `--relay` relay is left alone after three failed requests. `sync` ends with an error when all of them are, when the store cannot take an event, or after `--timeout` minutes. What it stored stays, and the next one starts again from the last sync that finished. Only one `sync` runs on a store at a time.
+The journal is `journal.jsonl`, next to the store: one line per key and per thing read about it, with the time. It also says when a key joined the network or left it. The visits older than a month that a later one replaced are dropped. The follow lists are next to it, one file per key. To read everything again, delete the folder of the store.
 
-`prune --days 400` deletes the works and the engagement older than that, which keeps the store from growing forever. The lists then rest on the last 400 days only, as they do after a first `sync --days 400`.
+`authors` keeps the authors that two independent keys of the network, from outside their own group, engaged with, and `authors --json` adds the ids of the events that prove each membership. `review` prints the same list as Markdown to read by hand: each author's name and articles, then who engaged and what they wrote, and at the end the authors left out because too few independent keys count. Both commands take `--list` to build another list by the same rule: `specs`, `themes`, `repos` for the git developers, `wiki` for the wiki authors and `apps` for the app developers.
 
-`authors` keeps the authors that two independent keys of the network, from outside their own group, engaged with, and `authors --json` adds the ids of the events that prove each membership. `review` prints the same list as Markdown to read by hand: each author's name and articles, then who engaged and what they wrote, and at the end the authors left out because too few keys count, or too few independent ones. Both commands take `--list` to build another list by the same rule: `specs`, `themes`, `repos` for the git developers, `wiki` for the wiki authors and `apps` for the app developers.
+The network is the seeds, `--seeds` to read them from another file than `seeds.txt`, and the keys on the lists of works. Engagement carries trust one way, across all lists: a key joins the network when enough independent keys that already belong to it engaged with its work, and from then on its own engagement counts. Engaging with someone's work costs nothing, so it brings no one in: a key that only comments, reacts or zaps counts for no one, however many authors it engaged with. Neither does a key that a single key of the network engaged with.
 
-The network starts from the seeds, `--seeds` to read them from another file than `seeds.txt`. Engagement carries trust one way, across all lists: a key belongs to the network when a key that already belongs to it engaged with its work. Engaging with someone's work costs nothing, so it brings no one in: a key that only comments, reacts or zaps counts for no one, however many authors it engaged with.
+An author's own group is every key that the seeds reach only through that author, along chains of engagement between keys of the network. An engager counts for an author when it still belongs to the network once the author is taken out. So keys that only engage with each other stay out together. No one counts for the only seed either, since all of the network is its own group.
 
-An author's own group is every key that the seeds reach only through that author. An engager counts for an author when it still belongs to the network once the author is taken out. So keys that only engage with each other stay out together. No one counts for the only seed either, since all of the network is its own group.
+Two keys are independent when the seeds reach each of them by its own chain of engagement, and the two chains share no key and do not go through the author. A key that brought ten others into the network can engage through all of them: they still count as one, so no key puts someone on a list on its own. `--min-engagers` sets how many independent keys an author needs, 2 unless you say otherwise. It decides who belongs to the network, so give the same one to every command. Two chains start from two seeds, and a seed needs two other keys of the network to be on a list itself. The lists grow with what the seeds engage with: with too few of them, or with seeds that engage with no one in common, the lists stay empty.
 
-Two keys are independent when the seeds reach each of them by its own chain of engagement, and the two chains share no key and do not go through the author. A key that brought ten others into the network can engage through all of them: they still count as one, so no key puts someone on a list on its own. `--min-engagers` sets how many independent keys an author needs, 2 unless you say otherwise, and `--min-engagers 1` only asks for one key that counts. Two chains start from two seeds, and a seed needs two other seeds to be on a list itself: choose at least three.
-
-`exclusions.txt`, `--exclusions` to read another file, holds what you decided by hand, one key per line like the seeds. A key alone is taken out: it leaves every list and counts for no one, and the keys that the seeds reached only through it go with it. A key followed by the word `engagement` keeps its place, but its engagement counts for no one. Without the file, nothing is excluded.
+`exclusions.txt`, `--exclusions` to read another file, holds what you decided by hand, one key per line like the seeds. A key alone is taken out: it leaves every list and counts for no one, and the keys that needed it to get in go with it. A key followed by the word `engagement` keeps its place, but its engagement counts for no one. Without the file, nothing is excluded.
 
 ```
 npub1... # spam, taken out with what it brought in
 npub1... engagement # stays listed, but keeps bringing spammers in
 ```
 
-`--list reporters` builds the reporters list. A report is confirmed when another key reports the same person, whatever the note or the reason, and a reporter needs two independent keys to confirm its reports. Reports cost nothing and anyone can repeat one, so they bring no one into the network: the key that confirms must belong to it already, as a seed or through the engagement its own work got. The reports of the other keys are only counted, once per report they repeat: a key that repeats two reports of the same reporter counts twice.
+`--list reporters` builds the reporters list. A report is confirmed when another key reports the same person, whatever the note or the reason, and a reporter needs two independent keys to confirm its reports. Reports cost nothing and anyone can repeat one, so they bring no one into the network, and a reporter is not part of it: the key that confirms must belong to it as a seed, or through the engagement its own work got. The reports of the other keys are only counted, once per report they repeat: a key that repeats two reports of the same reporter counts twice.
 
 A git developer is someone who announced a repository that others work with: the people who only send patches belong to the lists of people who engage. An app is a software application event (`kind:32267`), not a NIP-89 handler (`kind:31990`): most of those announce a DVM or a short-lived service.
 
-Not done yet: the halo and the lists of people who engage. Until the halo is there, the people who only read count for no one, which leaves out the authors that only they engaged with. Gaps remain. Two keys that each got a single engagement, from two parts of the network, bring in together every key they both engage with, which takes an exclusion to undo. A key that repeats the reports of two others is confirmed by them. Any engagement but a `-` reaction counts, a comment that calls the work spam included, and so does an answer to someone else in the comments under a work. An engagement that was deleted still counts, since `sync` does not download deletions.
+Not done yet: the halo and the lists of people who engage. Until the halo is there, the people who only read count for no one, which leaves out the authors that only they engaged with. Gaps remain. A key that repeats the reports of two others is confirmed by them. Any engagement but a `-` reaction counts, a comment that calls the work spam included, and so does an answer to someone else in the comments under a work. An engagement that was deleted still counts, since `sync` does not download deletions.
 
-The crawl has gaps of its own. An author is found when a key of the network comments on its work, reacts to it with a `k` tag, zaps it with a receipt that names the sender, or sends it an issue, a patch or a pull request: a `kind:1` reply counts once the author is known, but does not find it. The authors that no key of the network engaged with are not downloaded, so `review` no longer shows them. A key of the network brings in every author it engages with, each with its own budget, until someone takes it out. And a flood of replies on a work, or of reports on a key, pushes the older ones out of the 2,000 that are read.
+Reading a few keys at a time has gaps of its own. A key that the network neither engaged with nor follows is never read. A `kind:1` reply does not say that it is about a work, so it counts from the next visit to the author, which can take a month for a followed key that had published nothing. And a flood of reports on a key pushes the older ones out of the 2,000 that are read.
 
 ## Website
 
-`site/` is a static page to explore the lists: who is on each one, who engaged with their work, and a link to every event that proves it. Paste a key in its search box to see which lists it is on. A key that is on none, but that a key of the network engaged with, shows the same proofs and what it lacks: how many independent keys it has, and how many the list asks for. A key that only keys from outside the network engaged with stays unknown, since anyone can sign such engagement in any amount. The foot of the page names the seeds and the exclusions. The `site` command writes the data the page reads into `site/data`:
+`site/` is a static page to explore the lists: who is on each one, who engaged with their work, and a link to every event that proves it. Paste a key in its search box to see which lists it is on. A key that is on none, but that a key of the network engaged with, shows the same proofs and what it lacks: how many independent keys it has, and how many the list asks for. A key that only keys from outside the network engaged with stays unknown, since anyone can sign such engagement in any amount. The journal shows what was read lately and who joined, and the page of a key of the network says when it was last read. The other keys are only counted there: next to a name, "read and not listed" would look like a verdict. The foot of the page names the seeds and the exclusions. The `site` command writes the data the page reads into `site/data`, and `sync --site site/data` does so after each batch of keys:
 
 ```sh
 cargo run --release -- site
@@ -115,7 +120,7 @@ Then open http://localhost:8000. To put it online, run `site` and upload the `si
 
 ## Server
 
-Agate is not a daemon. On a server, a timer runs `sync` then `site` once a day, and a web server serves the `site` folder. `deploy/` holds a systemd service with its timer, and a Caddyfile.
+Agate is not a daemon. On a server, a timer runs a `sync` of about ten minutes every quarter of an hour, which updates the page as it goes, and a web server serves the `site` folder. `deploy/` holds a systemd service with its timer, and a Caddyfile.
 
 ```sh
 cargo build --release
@@ -128,10 +133,9 @@ sudo cp deploy/agate.service deploy/agate.timer /etc/systemd/system/
 sudo systemctl daemon-reload
 ```
 
-The service gives up on a sync after six hours, and the first sync is the long one: run it by hand, then turn the timer on.
+Then turn the timer on. The network grows from the seeds over the first hours, and the keys it follows are all read within a day or so.
 
 ```sh
-sudo -u agate sh -c 'cd /var/lib/agate && agate sync && agate site'
 sudo systemctl enable --now agate.timer
 ```
 

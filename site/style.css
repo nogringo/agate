@@ -726,6 +726,24 @@ q {
   white-space: nowrap;
 }
 
+.visit {
+  display: grid;
+  grid-template-columns: 8.5rem minmax(0, 1fr);
+  gap: 0 1rem;
+  padding: 0.55rem 0.5rem;
+  border-bottom: 1px solid var(--line);
+  overflow-wrap: anywhere;
+}
+
+.visits {
+  max-width: 50rem;
+}
+
+.stamp {
+  color: var(--soft);
+  font-size: var(--step--1);
+}
+
 .given .rows {
   max-width: 50rem;
   margin-top: 1rem;
@@ -786,6 +804,10 @@ q {
   .acts,
   .more.small {
     margin-left: 0;
+  }
+
+  .visit {
+    grid-template-columns: minmax(0, 1fr);
   }
 
   .act {

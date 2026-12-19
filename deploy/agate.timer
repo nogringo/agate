@@ -1,9 +1,9 @@
 [Unit]
-Description=Run Agate every day
+Description=Run Agate every quarter of an hour
 
 [Timer]
-OnCalendar=daily
-RandomizedDelaySec=1h
+OnCalendar=*:0/15
+RandomizedDelaySec=1min
 Persistent=true
 
 [Install]

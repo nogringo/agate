@@ -1,54 +1,63 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::io::ErrorKind;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use futures_util::future::try_join_all;
 use futures_util::stream::{self, StreamExt};
 use nostr_lmdb::NostrLmdb;
 use nostr_sdk::prelude::*;
-use serde::{Deserialize, Serialize};
 
-use crate::exclusions::Exclusions;
-use crate::files;
-use crate::frontier::Frontier;
-use crate::index::{ENGAGEMENT, GIT, Index};
+use crate::follows::Follows;
+use crate::index::{GIT, Index, Rules, patch_subject};
+use crate::journal::{DAY, Entry, Journal, MONTH, Step, WEEK};
 use crate::list::List;
+use crate::network::Network;
 use crate::outbox::{Plan, RelayLists};
+use crate::queue::{Batch, Queue};
+use crate::site;
+use crate::sweep::sweep;
 
 const PAGE_SIZE: usize = 500;
 const PAGE_TIMEOUT: Duration = Duration::from_secs(30);
+/// For a relay found in a relay list: the whole batch waits for the slowest of them.
+const LISTED_PAGE_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const COORDINATES_PER_REQUEST: usize = 100;
 /// Bytes. Primal and damus answer nothing to a filter that holds a longer tag value.
 const TAG_VALUE_LIMIT: usize = 255;
 const AUTHORS_PER_REQUEST: usize = 200;
 const REQUESTS_PER_RELAY: usize = 8;
-const RELAYS_AT_ONCE: usize = 16;
-/// Each round goes one step further from the seeds: the authors that the keys of the round
-/// before engaged with. The next sync takes over where this one stopped.
-const ROUNDS: usize = 10;
+const RELAYS_AT_ONCE: usize = 48;
 /// How many events a key, a work or a reported key brings back per request. Past that the
 /// request goes on without it, so a flood only costs the one that it is about.
 const BUDGET: usize = 2_000;
 /// A relay of the command line that failed this many requests is left alone for the rest of the run.
 const FAILURES_ALLOWED: usize = 3;
-/// An event can reach a relay long after its `created_at`, so what the last sync covered
+/// An event can reach a relay long after its `created_at`, so what the last visit covered
 /// is asked again from this long before it.
-const MARGIN: Duration = Duration::from_secs(86_400);
+const MARGIN: Duration = Duration::from_secs(DAY);
+
+fn kinds_of_works() -> Vec<Kind> {
+    let works = List::ALL.into_iter().filter(|l| *l != List::Reporters);
+    works.map(List::kind).collect()
+}
+
+fn works_of(keys: &[PublicKey]) -> Filter {
+    Filter::new()
+        .kinds(kinds_of_works())
+        .authors(keys.iter().copied())
+}
 
 /// What the lists read of what each of `keys` did. Each filter has its own budget, so that
 /// the works of a key do not get lost behind its reports or its patches.
 fn done_by(keys: &[PublicKey]) -> Vec<Filter> {
-    let works = List::ALL
-        .into_iter()
-        .filter(|list| *list != List::Reporters);
-    let kinds: Vec<Kind> = works.map(List::kind).collect();
-    let k: Vec<String> = kinds.iter().map(|kind| kind.as_u16().to_string()).collect();
-    let signed = [
-        Filter::new().kinds(kinds),
+    let k: Vec<String> = kinds_of_works()
+        .iter()
+        .map(|kind| kind.as_u16().to_string())
+        .collect();
+    let engagement = [
         Filter::new().kind(Kind::Reporting),
         Filter::new().kinds(GIT),
         Filter::new()
@@ -58,22 +67,23 @@ fn done_by(keys: &[PublicKey]) -> Vec<Filter> {
             .kind(Kind::Reaction)
             .custom_tags(SingleLetterTag::LOWERCASE_K, k),
     ];
-    let signed = signed.map(|filter| filter.authors(keys.iter().copied()));
+    let engagement = engagement.map(|filter| filter.authors(keys.iter().copied()));
     // A zap receipt is signed by the wallet service. It names the sender in `P`, when it
     // names it at all.
     let senders = keys.iter().map(PublicKey::to_hex);
     let zaps = Filter::new()
         .kind(Kind::ZapReceipt)
         .custom_tags(SingleLetterTag::UPPERCASE_P, senders);
-    signed.into_iter().chain([zaps]).collect()
+    let signed = [works_of(keys)].into_iter().chain(engagement);
+    signed.chain([zaps]).collect()
 }
 
-fn relay_lists(keys: &[PublicKey]) -> Vec<Filter> {
-    vec![
-        Filter::new()
-            .kind(Kind::RelayList)
-            .authors(keys.iter().copied()),
-    ]
+/// The last event of each of `kinds` that each of `keys` signed, whatever its age.
+fn latest(kinds: impl IntoIterator<Item = Kind>, keys: &[PublicKey]) -> Vec<Filter> {
+    let filter = Filter::new().kinds(kinds);
+    keys.chunks(AUTHORS_PER_REQUEST)
+        .map(|batch| filter.clone().authors(batch.iter().copied()))
+        .collect()
 }
 
 /// The works to name in each request. Those with an address too long for some relays
@@ -89,14 +99,23 @@ fn batches<'a>(works: impl IntoIterator<Item = &'a Coordinate>) -> Vec<Vec<&'a C
         .collect()
 }
 
-/// What cannot be asked of the key that engaged, and is asked for by work: a zap receipt is
-/// signed by the wallet service, and nothing tells a kind:1 reply or a reaction without a
-/// `k` tag from the rest of what a key wrote.
-fn untagged(works: &[&Coordinate]) -> Filter {
-    let kinds = [Kind::TextNote, Kind::Reaction, Kind::ZapReceipt];
-    Filter::new()
-        .kinds(kinds)
-        .coordinates(works.iter().copied())
+fn about(works: &[&Coordinate]) -> Filter {
+    Filter::new().coordinates(works.iter().copied())
+}
+
+/// What tells no one which work it is about unless the work is named: nothing sets a
+/// kind:1 reply or a reaction without a `k` tag apart from the rest of what a key wrote.
+/// Only the engagement of `network` counts, so no other is asked for. A zap receipt is
+/// signed by the wallet service, and who sent it is only known once it is read.
+fn engagement_with(works: &[&Coordinate], network: &[PublicKey]) -> Vec<Filter> {
+    let mut filters = Vec::new();
+    for batch in batches(works.iter().copied()) {
+        let notes = about(&batch).kinds([Kind::TextNote, Kind::Reaction]);
+        let signers = network.chunks(AUTHORS_PER_REQUEST);
+        filters.extend(signers.map(|keys| notes.clone().authors(keys.iter().copied())));
+        filters.push(about(&batch).kind(Kind::ZapReceipt));
+    }
+    filters
 }
 
 /// Whether the lists can read the event. Most zaps go to notes: such a receipt is not stored.
@@ -106,17 +125,60 @@ fn reads(event: &Event) -> bool {
     event.kind != Kind::ZapReceipt || works.into_iter().any(|work| kinds.contains(&work.kind))
 }
 
+/// Leaves out the text that the lists do not read, which is most of what there is to store:
+/// all of it for a work, and what follows the subject for a patch.
+fn shorten(event: &mut Event) {
+    if kinds_of_works().contains(&event.kind) {
+        event.content.clear();
+    } else if event.kind == Kind::GitPatch {
+        let subject = patch_subject(&event.content).map(|subject| format!("Subject: {subject}"));
+        event.content = subject.unwrap_or_default();
+    }
+}
+
 /// Whether some relays refuse the filter outright, which says nothing of what they hold.
 fn too_long_for_some(filter: &Filter) -> bool {
     let mut values = filter.generic_tags.values().flatten();
     values.any(|value| value.len() > TAG_VALUE_LIMIT)
 }
 
-fn bounded(filter: Filter, since: Option<Timestamp>) -> Filter {
-    match since {
-        Some(since) => filter.since(since),
-        None => filter,
+/// What to ask about keys of the network: all that those of `history` ever did, what the
+/// others did since their last visit, and who those of `follows` follow.
+fn signed_by(
+    keys: &[PublicKey],
+    history: &[PublicKey],
+    follows: &[PublicKey],
+    journal: &Journal,
+) -> Vec<Filter> {
+    let (new, known): (Vec<PublicKey>, Vec<PublicKey>) =
+        keys.iter().partition(|key| history.contains(key));
+    let mut filters = Vec::new();
+    if !new.is_empty() {
+        filters.extend(done_by(&new));
     }
+    let last = known
+        .iter()
+        .filter_map(|key| journal.last(key, Step::Activity));
+    if let Some(oldest) = last.map(|entry| entry.at).min() {
+        let recent = done_by(&known).into_iter();
+        filters.extend(recent.map(|filter| filter.since(oldest - MARGIN)));
+    }
+    let follows: Vec<PublicKey> = keys
+        .iter()
+        .filter(|key| follows.contains(key))
+        .copied()
+        .collect();
+    filters.extend(latest([Kind::ContactList], &follows));
+    filters
+}
+
+fn entries(keys: &[PublicKey], step: Step, at: Timestamp) -> impl Iterator<Item = Entry> {
+    keys.iter().map(move |key| Entry {
+        at,
+        key: *key,
+        step,
+        found: 0,
+    })
 }
 
 /// What each key, work or reported key that a request names brought back so far.
@@ -192,76 +254,30 @@ impl Cursor {
     }
 }
 
-/// What the syncs that finished covered, so that the next one only asks for what came since.
-#[derive(Default, Serialize, Deserialize)]
-#[serde(default)]
-struct State {
-    /// How far back the last sync went for what it met for the first time. `None` is all of history.
-    floor: Option<Timestamp>,
-    /// Whether the last sync followed relay lists.
-    outbox: bool,
-    /// When the last sync started.
-    synced_at: Option<Timestamp>,
-    /// Per relay of the command line, when the last sync that it answered in full started.
-    relays: BTreeMap<RelayUrl, Timestamp>,
-    /// Keys that the relays of the command line were asked about.
-    explored: BTreeSet<PublicKey>,
-    /// Keys that were followed to their own relays.
-    followed: BTreeSet<PublicKey>,
-    /// Keys whose works were asked about.
-    authors: BTreeSet<PublicKey>,
-    /// Reported keys whose other reports were asked for.
-    reported: BTreeSet<PublicKey>,
-}
-
-impl State {
-    fn load(path: &Path) -> Result<Self> {
-        match std::fs::read(path) {
-            Ok(json) => serde_json::from_slice(&json)
-                .with_context(|| format!("{} is damaged: run with --full", path.display())),
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(Self::default()),
-            Err(e) => Err(e.into()),
-        }
-    }
-
-    /// Whether a sync that goes back to `history` can build on this one.
-    fn covers(&self, history: Option<Timestamp>, outbox: bool) -> bool {
-        let far_enough = match (self.floor, history) {
-            (None, _) => true,
-            (Some(_), None) => false,
-            (Some(floor), Some(history)) => floor <= history,
-        };
-        self.synced_at.is_none() || far_enough && (self.outbox || !outbox)
-    }
-}
-
 /// Where a sync starts from, and how far it goes.
 pub struct Scope<'a> {
     /// The relays of the command line, asked about every key.
     pub relays: &'a [RelayUrl],
-    pub seeds: &'a [PublicKey],
-    pub exclusions: &'a Exclusions,
+    pub rules: &'a Rules,
     /// Whether to follow the keys to their own relays (NIP-65).
     pub outbox: bool,
-    pub days: Option<u64>,
-    pub full: bool,
-    pub profiles_only: bool,
+    /// No batch starts after this long.
+    pub time: Option<Duration>,
+    /// Where the website reads its data, written again after each batch.
+    pub site: Option<&'a Path>,
 }
 
-pub async fn run(db: &NostrLmdb, state: &Path, scope: &Scope<'_>) -> Result<()> {
-    let Scope { relays, outbox, .. } = *scope;
-    let started = Timestamp::now();
-    let history = scope
-        .days
-        .map(|d| started - Duration::from_secs(d * 86_400));
-    let mut previous = match scope.full {
-        true => State::default(),
-        false => State::load(state)?,
-    };
-    if !previous.covers(history, outbox) {
-        eprintln!("this sync reaches further than the last one: everything is asked again");
-        previous = State::default();
-    }
+/// Reads about the keys whose turn it is, a few at a time, until no key is left or the time
+/// is up. Each batch may change who is on the lists, so the next one is chosen after it.
+pub async fn run(
+    db: &NostrLmdb,
+    follows: &Follows,
+    journal: &mut Journal,
+    scope: &Scope<'_>,
+) -> Result<()> {
+    let Scope { relays, rules, .. } = *scope;
+    let started = Instant::now();
+    journal.tidy(Timestamp::now())?;
 
     // The client keeps its default in-memory store: with LMDB plugged in it would
     // hide replaced events, and the pagination cursor needs to see every event.
@@ -273,174 +289,72 @@ pub async fn run(db: &NostrLmdb, state: &Path, scope: &Scope<'_>) -> Result<()> 
     let run = &Run {
         client,
         db,
+        follows,
         relays,
-        history,
-        previous: &previous,
+        outbox: scope.outbox,
         failures: RefCell::default(),
         unreachable: RefCell::default(),
     };
 
-    if !scope.profiles_only {
-        let (mut followed, mut asked, mut confirmed) =
-            (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
-        let mut reached = previous.followed.clone();
-        for round in 1..=ROUNDS {
-            let (indexes, network) = Index::load(db, scope.seeds, scope.exclusions).await?;
-            let frontier = Frontier::new(db, &indexes, &network, scope.exclusions).await?;
-            drop(indexes);
-            let new_people: Vec<PublicKey> = frontier
-                .keys
-                .into_iter()
-                .filter(|key| followed.insert(*key))
-                .collect();
-            let mut new_works: BTreeMap<PublicKey, Vec<Coordinate>> = BTreeMap::new();
-            for work in frontier.works {
-                if asked.insert(work.clone()) {
-                    new_works.entry(work.public_key).or_default().push(work);
-                }
-            }
-            let new_reported: Vec<PublicKey> = frontier
-                .reported
-                .into_iter()
-                .filter(|key| confirmed.insert(*key))
-                .collect();
-            if new_people.is_empty() && new_works.is_empty() && new_reported.is_empty() {
-                break;
-            }
-            eprintln!(
-                "round {round}: {} keys, the works of {} authors and {} reported keys to ask about",
-                new_people.len(),
-                new_works.len(),
-                new_reported.len()
-            );
-
-            let mut lists = RelayLists::default();
-            if outbox {
-                // A relay list is replaced, not added to: the one in use can be of any age.
-                let filters = |relay: &RelayUrl| run.by_keys(relay, &new_people, None, relay_lists);
-                run.ask_all("relay lists", filters).await?;
-                lists = RelayLists::load(db).await?;
-            }
-
-            let filters = |relay: &RelayUrl| run.by_keys(relay, &new_people, history, done_by);
-            run.ask_all("what they did", filters).await?;
-            if outbox {
-                let plan = Plan::new(&lists.write, &new_people, relays);
-                let filters = |relay: &RelayUrl, keys: &[PublicKey]| {
-                    run.by_keys(relay, keys, history, done_by)
-                };
-                let plan = run.spread("outbox", plan, filters).await?;
-                // A key whose relays all stayed silent gets its history asked for again.
-                reached.extend(new_people.iter().filter(|key| plan.reached(key)));
-            }
-
-            let filters = |relay: &RelayUrl| {
-                let mut requests = run.by_works(relay, new_works.values().flatten().collect());
-                requests.extend(run.by_reported(relay, &new_reported));
-                requests
-            };
-            run.ask_all("replies, zaps and reports", filters).await?;
-            if outbox {
-                let plan = Plan::new(&lists.read, new_works.keys(), relays);
-                let filters = |relay: &RelayUrl, authors: &[PublicKey]| {
-                    let works = authors.iter().flat_map(|key| &new_works[key]).collect();
-                    run.by_works(relay, works)
-                };
-                run.spread("inbox", plan, filters).await?;
-            }
+    // Keys that no relay answered about: they wait for the next sync.
+    let mut unanswered = HashSet::new();
+    loop {
+        let (indexes, network) = Index::all(db, rules).await?;
+        let queue = Queue::new(db, follows, &indexes, &network, &rules.exclusions).await?;
+        sweep(db, &indexes, &network, &queue).await?;
+        follows.sweep(&queue.members)?;
+        journal.follow(&queue.members, Timestamp::now())?;
+        if let Some(out) = scope.site {
+            site::write(db, rules, &indexes, &queue, journal, out).await?;
         }
+        drop(indexes);
 
-        let mut covered = State {
-            floor: history,
-            outbox,
-            synced_at: Some(started),
-            relays: previous.relays.clone(),
-            explored: previous.explored.clone(),
-            followed: reached,
-            authors: previous.authors.clone(),
-            reported: previous.reported.clone(),
+        if scope.time.is_some_and(|time| started.elapsed() >= time) {
+            eprintln!("time is up, the next sync goes on from here");
+            break;
+        }
+        let now = Timestamp::now();
+        let Some(batch) = queue.next(journal, &unanswered, now) else {
+            eprintln!("every key was read recently");
+            break;
         };
-        covered.explored.extend(followed);
-        covered
-            .authors
-            .extend(asked.iter().map(|work| work.public_key));
-        covered.reported.extend(confirmed);
-        let failures = run.failures.borrow();
-        let answered = relays.iter().filter(|relay| !failures.contains_key(relay));
-        covered
-            .relays
-            .extend(answered.map(|relay| (relay.clone(), started)));
-        files::replace(state, &serde_json::to_vec(&covered)?)?;
+        let done = run.read(&batch, &network, journal, now).await?;
+        let read = done.iter().filter(|entry| entry.step == batch.step());
+        let read: HashSet<PublicKey> = read.map(|entry| entry.key).collect();
+        unanswered.extend(batch.keys().iter().filter(|key| !read.contains(key)));
+        report(&batch, &done, &queue, journal, now);
+        journal.write(done)?;
     }
-
-    let (indexes, network) = Index::load(db, scope.seeds, scope.exclusions).await?;
-    let frontier = Frontier::new(db, &indexes, &network, scope.exclusions).await?;
-    let people: Vec<PublicKey> = indexes
-        .iter()
-        .flat_map(|index| &index.authors)
-        .flat_map(|(pubkey, author)| {
-            let engagers = author.engagers();
-            let author = (!engagers.is_empty()).then_some(*pubkey);
-            engagers.into_iter().chain(author)
-        })
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    drop(indexes);
-    let profiles = |keys: &[PublicKey]| -> Vec<Filter> {
-        keys.chunks(AUTHORS_PER_REQUEST)
-            .map(|batch| {
-                Filter::new()
-                    .kind(Kind::Metadata)
-                    .authors(batch.iter().copied())
-            })
-            .collect()
-    };
-    run.ask_all("profiles", |_| profiles(&people)).await?;
-    if outbox {
-        // Only the relay lists of the keys that the crawl follows say where to go.
-        let lists = RelayLists::load(db).await?;
-        let listed = people.iter().filter(|key| frontier.keys.contains(key));
-        let plan = Plan::new(&lists.write, listed, relays);
-        run.spread("profiles", plan, |_, keys| profiles(keys))
-            .await?;
-    }
-
     client.shutdown().await;
     Ok(())
 }
 
-/// Deletes the works and the engagement older than `days`, which leaves the store as a first
-/// `sync --days` would fill it.
-pub async fn prune(db: &NostrLmdb, state: &Path, days: u64) -> Result<()> {
-    let cutoff = Timestamp::now() - Duration::from_secs(days * 86_400);
-    // Profiles and relay lists stay: the one in use can be of any age.
-    let engagement = ENGAGEMENT.map(|(_, kind, _)| kind);
-    let mut deleted = 0;
-    for kind in List::ALL.map(List::kind).into_iter().chain(engagement) {
-        let old = Filter::new().kind(kind).until(cutoff);
-        deleted += db.count(old.clone()).await?;
-        db.delete(old).await?;
-    }
-
-    // A later sync that reaches further back has to ask for all of it again.
-    let mut covered = State::load(state)?;
-    if covered.synced_at.is_some() && covered.floor.is_none_or(|floor| floor < cutoff) {
-        covered.floor = Some(cutoff);
-        files::replace(state, &serde_json::to_vec(&covered)?)?;
-    }
-    eprintln!("{deleted} events deleted");
-    Ok(())
+fn report(batch: &Batch, done: &[Entry], queue: &Queue, journal: &Journal, now: Timestamp) {
+    let found = |step| done.iter().filter(move |e| e.step == step && e.found > 0);
+    let what = match batch {
+        Batch::Members(keys) => format!("{} keys of the network", keys.len()),
+        Batch::Candidates(keys) => {
+            let published = found(Step::Works).count();
+            format!("{} candidates, {published} published a work", keys.len())
+        }
+        Batch::Reported(keys) => format!("{} reported keys", keys.len()),
+        Batch::Reporters(keys) => format!("{} reporters", keys.len()),
+    };
+    let seconds = Timestamp::now().as_secs().saturating_sub(now.as_secs());
+    eprintln!(
+        "read {what} in {seconds} s. The network has {} keys, {} followed keys wait",
+        queue.members.len(),
+        queue.followed_due(journal, now).len(),
+    );
 }
 
 struct Run<'a> {
     client: &'a Client,
     db: &'a NostrLmdb,
+    follows: &'a Follows,
     /// The relays of the command line, asked about everything.
     relays: &'a [RelayUrl],
-    /// How far back to go for what is met for the first time. `None` is all of history.
-    history: Option<Timestamp>,
-    previous: &'a State,
+    outbox: bool,
     /// Failed requests per relay of the command line.
     failures: RefCell<HashMap<RelayUrl, usize>>,
     /// Relays found in relay lists that did not answer: they are not tried again.
@@ -448,94 +362,124 @@ struct Run<'a> {
 }
 
 impl Run<'_> {
-    /// How far back to ask `relay`: to `history` for what is new, and to the last sync for
-    /// what that sync `covered`.
-    fn since(
+    /// Reads what there is to read about a batch. Returns what was done: a step that none of
+    /// the relays of the command line answered is left out, and stays to be done.
+    async fn read(
         &self,
-        relay: &RelayUrl,
-        history: Option<Timestamp>,
-        covered: bool,
-    ) -> Option<Timestamp> {
-        let last = match self.relays.contains(relay) {
-            true => self.previous.relays.get(relay).copied(),
-            false => self.previous.synced_at,
-        };
-        match last {
-            Some(last) if covered => {
-                let recent = last - MARGIN;
-                Some(history.map_or(recent, |history| history.max(recent)))
-            }
-            _ => history,
+        batch: &Batch,
+        network: &Network,
+        journal: &Journal,
+        now: Timestamp,
+    ) -> Result<Vec<Entry>> {
+        match batch {
+            Batch::Members(keys) => self.visit(keys, true, network, journal, now).await,
+            Batch::Candidates(keys) => self.visit(keys, false, network, journal, now).await,
+            Batch::Reported(keys) => self.reports(keys, now).await,
+            Batch::Reporters(keys) => self.introductions(keys, now).await,
         }
     }
 
-    /// Splits `items` by how far back `relay` is asked about them.
-    fn split<T>(
-        &self,
-        relay: &RelayUrl,
-        items: Vec<T>,
-        history: Option<Timestamp>,
-        covered: impl Fn(&T) -> bool,
-    ) -> [(Option<Timestamp>, Vec<T>); 2] {
-        let recent = self.since(relay, history, true);
-        if recent == history {
-            return [(history, items), (history, Vec::new())];
-        }
-        let (old, new) = items.into_iter().partition(covered);
-        [(recent, old), (history, new)]
+    async fn introductions(&self, keys: &[PublicKey], now: Timestamp) -> Result<Vec<Entry>> {
+        let filters = latest([Kind::Metadata, Kind::RelayList], keys);
+        Ok(match self.ask_all("relay lists", filters).await? {
+            true => entries(keys, Step::Relays, now).collect(),
+            false => Vec::new(),
+        })
     }
 
-    /// `filters` for each batch of `keys`, back to `history`, or only to the last sync for
-    /// the keys that it asked this relay about already.
-    fn by_keys(
+    /// The reports of anyone on `keys`: a reporter is rarely part of the network, so its
+    /// reports cannot be asked of it.
+    async fn reports(&self, keys: &[PublicKey], now: Timestamp) -> Result<Vec<Entry>> {
+        let batches = keys.chunks(AUTHORS_PER_REQUEST);
+        let filters = batches.map(|batch| {
+            let reports = Filter::new().kind(Kind::Reporting);
+            reports.pubkeys(batch.iter().copied())
+        });
+        Ok(match self.ask_all("reports", filters.collect()).await? {
+            true => entries(keys, Step::Reports, now).collect(),
+            false => Vec::new(),
+        })
+    }
+
+    /// Reads who `keys` are, what they signed, and what the network did with their works.
+    /// Only the works of a candidate are of any use.
+    async fn visit(
         &self,
-        relay: &RelayUrl,
         keys: &[PublicKey],
-        history: Option<Timestamp>,
-        filters: impl Fn(&[PublicKey]) -> Vec<Filter>,
-    ) -> Vec<Filter> {
-        let covered = match self.relays.contains(relay) {
-            true => &self.previous.explored,
-            false => &self.previous.followed,
+        members: bool,
+        network: &Network,
+        journal: &Journal,
+        now: Timestamp,
+    ) -> Result<Vec<Entry>> {
+        let due = |step, every| -> Vec<PublicKey> {
+            let due = keys.iter().filter(|key| journal.due(key, step, every, now));
+            due.copied().collect()
         };
-        let covered = |key: &PublicKey| covered.contains(key);
-        let mut requests = Vec::new();
-        for (since, keys) in self.split(relay, keys.to_vec(), history, covered) {
-            for batch in keys.chunks(AUTHORS_PER_REQUEST) {
-                let about_them = filters(batch).into_iter();
-                requests.extend(about_them.map(|filter| bounded(filter, since)));
+        let mut done = Vec::new();
+        let unknown = due(Step::Relays, WEEK);
+        if !unknown.is_empty() {
+            done = self.introductions(&unknown, now).await?;
+        }
+        let lists = match self.outbox {
+            true => RelayLists::load(self.db).await?,
+            false => RelayLists::default(),
+        };
+
+        let (history, follows) = match members {
+            true => (due(Step::History, MONTH), due(Step::Follows, WEEK)),
+            false => (Vec::new(), Vec::new()),
+        };
+        let signed = |keys: &[PublicKey]| -> Vec<Filter> {
+            if !members {
+                return vec![works_of(keys)];
             }
+            signed_by(keys, &history, &follows, journal)
+        };
+        if !self.ask_all("what they signed", signed(keys)).await? {
+            return Ok(done);
         }
-        requests
-    }
+        let plan = Plan::new(&lists.write, keys, self.relays);
+        let plan = self.spread("outbox", plan, signed).await?;
 
-    /// What others did with each batch of `works`, asking only for what is new about the
-    /// works of the authors that the last sync asked about.
-    fn by_works(&self, relay: &RelayUrl, works: Vec<&Coordinate>) -> Vec<Filter> {
-        let asked = |work: &&Coordinate| self.previous.authors.contains(&work.public_key);
-        let mut requests = Vec::new();
-        for (since, works) in self.split(relay, works, self.history, asked) {
-            let batches = batches(works).into_iter();
-            requests.extend(batches.map(|batch| bounded(untagged(&batch), since)));
+        let mut works: BTreeMap<PublicKey, Vec<Coordinate>> = BTreeMap::new();
+        for work in self.db.query(works_of(keys)).await? {
+            let address = work.coordinate();
+            works.entry(work.pubkey).or_default().extend(address);
         }
-        requests
-    }
+        let heard: Vec<PublicKey> = network
+            .keys()
+            .filter(|key| network.hears(key))
+            .copied()
+            .collect();
+        let engagement = |authors: &[PublicKey]| {
+            let works = authors.iter().filter_map(|key| works.get(key)).flatten();
+            engagement_with(&works.collect::<Vec<_>>(), &heard)
+        };
+        if !self.ask_all("engagement", engagement(keys)).await? {
+            return Ok(done);
+        }
+        let plan_of_works = Plan::new(&lists.read, works.keys(), self.relays);
+        self.spread("inbox", plan_of_works, engagement).await?;
 
-    /// The reports of anyone on each batch of `keys`: a reporter is rarely part of the
-    /// network, so its reports cannot be asked of it.
-    fn by_reported(&self, relay: &RelayUrl, keys: &[PublicKey]) -> Vec<Filter> {
-        let asked = |key: &PublicKey| self.previous.reported.contains(key);
-        let mut requests = Vec::new();
-        for (since, keys) in self.split(relay, keys.to_vec(), self.history, asked) {
-            let batches = keys.chunks(AUTHORS_PER_REQUEST);
-            let reports = |batch: &[PublicKey]| {
-                Filter::new()
-                    .kind(Kind::Reporting)
-                    .pubkeys(batch.iter().copied())
+        done.extend(entries(keys, Step::Works, now).map(|entry| Entry {
+            found: works.get(&entry.key).map_or(0, Vec::len),
+            ..entry
+        }));
+        if members {
+            done.extend(entries(keys, Step::Activity, now));
+            done.extend(entries(&follows, Step::Follows, now));
+            // A key whose relays all stayed silent gets its history asked for again.
+            let whole = |key: &PublicKey| {
+                let listed = lists
+                    .write
+                    .get(key)
+                    .is_some_and(|relays| !relays.is_empty());
+                !listed || plan.reached(key)
             };
-            requests.extend(batches.map(|batch| bounded(reports(batch), since)));
+            let whole: Vec<PublicKey> = history.into_iter().filter(whole).collect();
+            done.extend(entries(&whole, Step::History, now));
         }
-        requests
+        Ok(done)
     }
 
     /// Asks a relay of the command line, unless it failed too often. Returns how many events
@@ -568,32 +512,27 @@ impl Run<'_> {
         failures.get(relay).is_some_and(|n| *n >= FAILURES_ALLOWED)
     }
 
-    /// Runs the filters made for each relay of the command line, a few requests at a time per relay.
-    async fn ask_all(&self, name: &str, filters: impl Fn(&RelayUrl) -> Vec<Filter>) -> Result<()> {
+    /// Asks all the relays of the command line, a few requests at a time per relay. Returns
+    /// whether one of them at least answered every request.
+    async fn ask_all(&self, name: &str, filters: Vec<Filter>) -> Result<bool> {
         let filters = &filters;
         let relays = self.relays.iter().filter(|relay| !self.left_alone(relay));
         let per_relay = relays.map(|relay| async move {
-            let filters = filters(relay);
-            let total = filters.len();
-            let mut requests = stream::iter(filters)
-                .map(|filter| self.ask(relay, name, filter))
+            let mut requests = stream::iter(filters.clone())
+                .map(|filter| async move {
+                    let expected = too_long_for_some(&filter);
+                    let (_, complete) = self.ask(relay, name, filter).await?;
+                    anyhow::Ok(complete || expected)
+                })
                 .buffer_unordered(REQUESTS_PER_RELAY);
-
-            let (mut done, mut count) = (0, 0);
+            let mut answered = true;
             while let Some(request) = requests.next().await {
-                done += 1;
-                count += request?.0;
-                if done % 50 == 0 {
-                    eprintln!("{relay} {name}: {done}/{total} requests, {count} events");
-                }
+                answered &= request?;
             }
-            if !self.left_alone(relay) {
-                eprintln!("{relay} {name}: done, {count} events");
-            }
-            anyhow::Ok(())
+            anyhow::Ok(answered)
         });
-        try_join_all(per_relay).await?;
-        Ok(())
+        let answered = try_join_all(per_relay).await?;
+        Ok(answered.contains(&true))
     }
 
     /// Asks each relay of the plan about the keys that still need an answer, a few relays at a time.
@@ -601,7 +540,7 @@ impl Run<'_> {
         &self,
         name: &str,
         mut plan: Plan,
-        filters: impl Fn(&RelayUrl, &[PublicKey]) -> Vec<Filter>,
+        filters: impl Fn(&[PublicKey]) -> Vec<Filter>,
     ) -> Result<Plan> {
         let relays = std::mem::take(&mut plan.relays);
         let shared = RefCell::new(plan);
@@ -609,79 +548,58 @@ impl Run<'_> {
         let mut visits = stream::iter(&relays)
             .map(|(relay, keys)| async move {
                 if self.unreachable.borrow().contains(relay) {
-                    return Ok(None);
+                    return Ok(());
                 }
                 let pending = plan.borrow().pending(keys);
                 if pending.is_empty() {
-                    return Ok(None);
+                    return Ok(());
                 }
-                let count = self.visit(relay, name, filters(relay, &pending)).await?;
-                match count {
-                    Some(count) => {
-                        plan.borrow_mut().answered(&pending);
-                        if count > 0 {
-                            eprintln!("{relay} {name}: done, {count} events");
-                        }
-                    }
-                    None => {
-                        self.unreachable.borrow_mut().insert(relay.clone());
-                    }
+                if self.ask_listed(relay, name, filters(&pending)).await? {
+                    plan.borrow_mut().answered(&pending);
+                } else {
+                    self.unreachable.borrow_mut().insert(relay.clone());
                 }
-                anyhow::Ok(Some(count.is_some()))
+                anyhow::Ok(())
             })
             .buffer_unordered(RELAYS_AT_ONCE);
-
-        let (mut answered, mut silent) = (0, 0);
         while let Some(visit) = visits.next().await {
-            match visit? {
-                Some(true) => answered += 1,
-                Some(false) => silent += 1,
-                None => {}
-            }
+            visit?;
         }
-        eprintln!("{name}: {answered} relays answered, {silent} did not");
         drop(visits);
         Ok(shared.into_inner())
     }
 
-    /// Stays connected for the time of these requests. `None` when the relay did not answer them all.
-    async fn visit(
-        &self,
-        relay: &RelayUrl,
-        name: &str,
-        filters: Vec<Filter>,
-    ) -> Result<Option<usize>> {
+    /// Asks a relay found in a relay list, and stays connected for the time of these requests.
+    /// Returns whether it answered them all.
+    async fn ask_listed(&self, relay: &RelayUrl, name: &str, filters: Vec<Filter>) -> Result<bool> {
         // Anyone can put a relay in a list: it only gets to store what was asked for.
         let relay_added = self.client.add_relay(relay).reconnect(false);
         if relay_added.verify_subscriptions(true).await.is_err() {
-            return Ok(None);
+            return Ok(false);
         }
-        let count = async {
+        let answered = async {
             let connection = self.client.try_connect_relay(relay, CONNECT_TIMEOUT);
             if connection.await.is_err() {
-                return Ok(None);
+                return Ok(false);
             }
 
             let mut requests = stream::iter(filters)
                 .map(|filter| async move {
                     let expected = too_long_for_some(&filter);
-                    let (events, complete) = self.download(relay, name, filter).await?;
-                    anyhow::Ok((events, complete || expected))
+                    let (_, complete) = self.download(relay, name, filter).await?;
+                    anyhow::Ok(complete || expected)
                 })
                 .buffer_unordered(REQUESTS_PER_RELAY);
-            let mut count = 0;
             while let Some(request) = requests.next().await {
-                let (events, complete) = request?;
-                if !complete {
-                    return Ok(None);
+                if !request? {
+                    return Ok(false);
                 }
-                count += events;
             }
-            anyhow::Ok(Some(count))
+            anyhow::Ok(true)
         };
-        let count = count.await;
+        let answered = answered.await;
         let _ = self.client.remove_relay(relay).force().await;
-        count
+        answered
     }
 
     /// Pages back through what a relay has for a filter, within the budget of each key or
@@ -707,13 +625,16 @@ impl Run<'_> {
             let size = events.len();
             let oldest = events.iter().map(|event| event.created_at).min();
             let mut fresh = 0;
-            for event in events {
+            for mut event in events {
                 if !seen.insert(event.id) {
                     continue;
                 }
                 fresh += 1;
                 spent.charge(&filter, &event);
-                if reads(&event) {
+                if event.kind == Kind::ContactList {
+                    self.follows.save(&event)?;
+                } else if reads(&event) {
+                    shorten(&mut event);
                     let stored = self.db.save_event(&event).await;
                     stored.with_context(|| format!("could not store {}", event.id))?;
                 }
@@ -744,7 +665,11 @@ impl Run<'_> {
             }
             anyhow::Ok(())
         };
-        let failure = match tokio::time::timeout(PAGE_TIMEOUT, answer).await {
+        let patience = match self.relays.contains(relay) {
+            true => PAGE_TIMEOUT,
+            false => LISTED_PAGE_TIMEOUT,
+        };
+        let failure = match tokio::time::timeout(patience, answer).await {
             Ok(Ok(())) => return (events, true),
             Ok(Err(e)) => e.to_string(),
             Err(_) => "no answer in time".to_owned(),
@@ -760,152 +685,6 @@ mod tests {
 
     fn at(seconds: u64) -> Timestamp {
         Timestamp::from_secs(seconds)
-    }
-
-    async fn temporary_store() -> Result<(std::path::PathBuf, NostrLmdb)> {
-        let path =
-            std::env::temp_dir().join(format!("agate-test-{}", Keys::generate().public_key()));
-        let db = NostrLmdb::open(&path).await?;
-        Ok((path, db))
-    }
-
-    #[tokio::test]
-    async fn asks_only_for_what_came_since_the_last_sync_about_the_keys_it_followed() -> Result<()>
-    {
-        let (path, db) = temporary_store().await?;
-        let [ann, bob, carl] = std::array::from_fn(|_| Keys::generate().public_key());
-        let url = |relay: &str| RelayUrl::parse(relay).unwrap();
-        let [answered, failed, listed] =
-            ["answered", "failed", "listed"].map(|name| url(&format!("wss://{name}.example")));
-        let day = MARGIN.as_secs();
-
-        let previous = State {
-            synced_at: Some(at(10 * day)),
-            relays: BTreeMap::from([
-                (answered.clone(), at(10 * day)),
-                (failed.clone(), at(6 * day)),
-            ]),
-            explored: BTreeSet::from([ann, carl]),
-            followed: BTreeSet::from([ann]),
-            ..State::default()
-        };
-        let run = Run {
-            client: &Client::default(),
-            db: &db,
-            relays: &[answered.clone(), failed.clone(), url("wss://added.example")],
-            history: Some(at(2 * day)),
-            previous: &previous,
-            failures: RefCell::default(),
-            unreachable: RefCell::default(),
-        };
-        let asked = |relay: &RelayUrl, history| -> Vec<(Vec<PublicKey>, Option<Timestamp>)> {
-            let filters = run.by_keys(relay, &[ann, bob], history, relay_lists);
-            let authors = |filter: &Filter| filter.authors.clone().unwrap().into_iter().collect();
-            filters.iter().map(|f| (authors(f), f.since)).collect()
-        };
-        let both = {
-            let mut both = vec![ann, bob];
-            both.sort();
-            both
-        };
-
-        // A day before the last sync for ann, the whole history for bob, who is new.
-        let split = |last| vec![(vec![ann], Some(at(last))), (vec![bob], Some(at(2 * day)))];
-        assert_eq!(asked(&answered, run.history), split(9 * day));
-        // A relay that failed is asked again from the last sync it answered.
-        assert_eq!(asked(&failed, run.history), split(5 * day));
-        // A relay found in a relay list goes by when the last sync started.
-        assert_eq!(asked(&listed, run.history), split(9 * day));
-        // A relay given for the first time is asked for everything.
-        assert_eq!(
-            asked(&run.relays[2], run.history),
-            [(both, Some(at(2 * day)))]
-        );
-        // What has no age limit is still only asked once.
-        assert_eq!(
-            asked(&answered, None),
-            [(vec![ann], Some(at(9 * day))), (vec![bob], None)]
-        );
-
-        // None of Carl's own relays answered the last sync: only they are asked for his history.
-        let asked = |relay: &RelayUrl| -> Vec<Option<Timestamp>> {
-            let filters = run.by_keys(relay, &[carl], run.history, relay_lists);
-            filters.iter().map(|filter| filter.since).collect()
-        };
-        assert_eq!(asked(&answered), [Some(at(9 * day))]);
-        assert_eq!(asked(&listed), [Some(at(2 * day))]);
-
-        drop(db);
-        std::fs::remove_dir_all(path)?;
-        Ok(())
-    }
-
-    #[test]
-    fn starts_over_when_asked_to_reach_further_than_the_last_sync() {
-        let synced = |floor: Option<u64>, outbox| State {
-            floor: floor.map(at),
-            outbox,
-            synced_at: Some(at(100)),
-            ..State::default()
-        };
-        assert!(State::default().covers(None, true));
-        assert!(synced(Some(50), true).covers(Some(at(60)), true));
-        assert!(!synced(Some(50), true).covers(Some(at(40)), true));
-        assert!(!synced(Some(50), true).covers(None, true));
-        assert!(synced(None, true).covers(Some(at(40)), false));
-        assert!(!synced(None, false).covers(None, true));
-    }
-
-    #[tokio::test]
-    async fn prunes_old_works_and_engagement_but_no_profile() -> Result<()> {
-        let (path, db) = temporary_store().await?;
-        let keys = Keys::generate();
-        let state = path.join("sync.json");
-        let day = 86_400;
-        let now = Timestamp::now().as_secs();
-        let dated = |kind: Kind, content: &str, days_ago: u64| {
-            EventBuilder::new(kind, content)
-                .tag(Tag::identifier(content))
-                .custom_created_at(at(now - days_ago * day))
-                .finalize(&keys)
-        };
-
-        let old_profile = dated(Kind::Metadata, "{}", 900)?;
-        let recent = dated(Kind::LongFormTextNote, "recent", 5)?;
-        let events = [
-            &old_profile,
-            &recent,
-            &dated(Kind::LongFormTextNote, "old", 40)?,
-            &dated(Kind::TextNote, "old note", 40)?,
-        ];
-        for event in events {
-            db.save_event(event).await?;
-        }
-        let synced = State {
-            synced_at: Some(at(now)),
-            ..State::default()
-        };
-        files::replace(&state, &serde_json::to_vec(&synced)?)?;
-
-        prune(&db, &state, 30).await?;
-        let mut left: Vec<EventId> = db
-            .query(Filter::new())
-            .await?
-            .iter()
-            .map(|e| e.id)
-            .collect();
-        left.sort();
-        let mut kept = vec![old_profile.id, recent.id];
-        kept.sort();
-        assert_eq!(left, kept);
-        // The whole history is no longer there: a sync that wants it starts over.
-        let pruned = State::load(&state)?;
-        assert!(!pruned.covers(None, false));
-        assert!(pruned.covers(Some(at(now - 29 * day)), false));
-
-        drop(db);
-        std::fs::remove_dir_all(path)?;
-        Ok(())
     }
 
     #[test]
@@ -929,55 +708,84 @@ mod tests {
         assert_eq!(batches[1], [&fits]);
         assert_eq!(batches[2], [&long]);
         // Only the request for the long address may be refused without the relay being at fault.
-        assert!(!too_long_for_some(&untagged(&batches[1])));
-        assert!(too_long_for_some(&untagged(&batches[2])));
+        assert!(!too_long_for_some(&about(&batches[1])));
+        assert!(too_long_for_some(&about(&batches[2])));
     }
 
-    #[tokio::test]
-    async fn names_keys_of_the_network_or_their_works_in_every_request() -> Result<()> {
-        let (path, db) = temporary_store().await?;
-        let [ann, spammer] = std::array::from_fn(|_| Keys::generate().public_key());
+    fn named(filter: &Filter, tag: SingleLetterTag) -> Option<BTreeSet<String>> {
+        filter.generic_tags.get(&tag).cloned()
+    }
+
+    #[test]
+    fn asks_for_the_engagement_of_the_network_only() {
+        let [ann, fan] = std::array::from_fn(|_| Keys::generate().public_key());
         let work = Coordinate::new(Kind::LongFormTextNote, ann).identifier("why");
-        let relay = RelayUrl::parse("wss://relay.example")?;
-        let previous = State::default();
-        let run = Run {
-            client: &Client::default(),
-            db: &db,
-            relays: std::slice::from_ref(&relay),
-            history: None,
-            previous: &previous,
-            failures: RefCell::default(),
-            unreachable: RefCell::default(),
-        };
-
-        let named = |filter: &Filter, tag| filter.generic_tags.get(&tag).cloned();
-        let by_keys = run.by_keys(&relay, &[ann], None, done_by);
-        let (zaps, signed) = by_keys.split_last().unwrap();
-        let authors = Some(BTreeSet::from([ann]));
-        assert!(signed.iter().all(|filter| filter.authors == authors));
-        let sender = Some(BTreeSet::from([ann.to_hex()]));
-        assert_eq!(named(zaps, SingleLetterTag::UPPERCASE_P), sender);
-        assert_eq!(zaps.kinds, Some(BTreeSet::from([Kind::ZapReceipt])));
-
-        let by_works = run.by_works(&relay, vec![&work]);
         let works = Some(BTreeSet::from([work.to_string()]));
-        assert_eq!(by_works.len(), 1);
-        assert_eq!(named(&by_works[0], SingleLetterTag::LOWERCASE_A), works);
 
-        let by_reported = run.by_reported(&relay, &[spammer]);
-        let reported = Some(BTreeSet::from([spammer.to_hex()]));
-        assert_eq!(by_reported.len(), 1);
-        assert_eq!(
-            named(&by_reported[0], SingleLetterTag::LOWERCASE_P),
-            reported
-        );
-        assert_eq!(
-            by_reported[0].kinds,
-            Some(BTreeSet::from([Kind::Reporting]))
-        );
+        let filters = engagement_with(&[&work], &[fan]);
+        let [notes, zaps] = filters.as_slice() else {
+            panic!("{filters:?}");
+        };
+        assert_eq!(named(notes, SingleLetterTag::LOWERCASE_A), works);
+        assert_eq!(notes.authors, Some(BTreeSet::from([fan])));
+        // The wallet service signs the receipts, so nothing but the work can be named.
+        assert_eq!(named(zaps, SingleLetterTag::LOWERCASE_A), works);
+        assert_eq!(zaps.kinds, Some(BTreeSet::from([Kind::ZapReceipt])));
+        // Without a work to name, a filter would ask for everything.
+        assert!(engagement_with(&[], &[fan]).is_empty());
+    }
 
-        drop(db);
-        std::fs::remove_dir_all(path)?;
+    #[test]
+    fn asks_a_key_for_its_whole_history_once_and_then_for_what_is_new() -> Result<()> {
+        let [ann, bob] = std::array::from_fn(|_| Keys::generate().public_key());
+        let path = std::env::temp_dir().join(format!("agate-test-{ann}.jsonl"));
+        let mut journal = Journal::load(&path)?;
+        journal.write(entries(&[ann], Step::Activity, at(10 * DAY)).collect())?;
+
+        let filters = signed_by(&[ann, bob], &[bob], &[ann], &journal);
+        let (follows, signed) = filters.split_last().unwrap();
+        for (key, since) in [(ann, Some(at(9 * DAY))), (bob, None)] {
+            let of_key = |filter: &&Filter| {
+                filter.authors == Some(BTreeSet::from([key]))
+                    || named(filter, SingleLetterTag::UPPERCASE_P)
+                        == Some(BTreeSet::from([key.to_hex()]))
+            };
+            let of_key: Vec<&Filter> = signed.iter().filter(of_key).collect();
+            assert_eq!(of_key.len(), done_by(&[key]).len());
+            assert!(of_key.iter().all(|filter| filter.since == since));
+        }
+        // Who a key follows is asked for whatever its age.
+        assert_eq!(follows.kinds, Some(BTreeSet::from([Kind::ContactList])));
+        assert_eq!(follows.authors, Some(BTreeSet::from([ann])));
+        assert_eq!(follows.since, None);
+
+        std::fs::remove_file(path)?;
+        Ok(())
+    }
+
+    #[test]
+    fn stores_no_text_of_a_work_and_only_the_subject_of_a_patch() -> Result<()> {
+        let stored = |kind, content| -> Result<(EventId, EventId, String)> {
+            let event = EventBuilder::new(kind, content).finalize(&Keys::generate())?;
+            let mut short = event.clone();
+            shorten(&mut short);
+            Ok((event.id, short.id, short.content))
+        };
+        let patch = "From 1f0c\nSubject: [PATCH] skip an empty store\n---\n src/store.rs | 2 +-";
+        for (kind, content, left) in [
+            (Kind::LongFormTextNote, "A long text", ""),
+            (
+                Kind::GitPatch,
+                patch,
+                "Subject: [PATCH] skip an empty store",
+            ),
+            (Kind::Comment, "Nice", "Nice"),
+        ] {
+            let (id, short_id, content) = stored(kind, content)?;
+            assert_eq!(content, left);
+            // The proof is the event that relays serve under this id.
+            assert_eq!(id, short_id);
+        }
         Ok(())
     }
 
@@ -1008,11 +816,11 @@ mod tests {
             Coordinate::new(Kind::LongFormTextNote, quiet.public_key()).identifier(identifier)
         };
         let (flooded, other) = (work("flooded"), work("other"));
-        let mut filter = untagged(&[&flooded, &other]);
+        let mut filter = about(&[&flooded, &other]);
         let mut spent = Spent::default();
-        let about = |work: &Coordinate| Tag::parse(["a", &work.to_string()]);
+        let names = |work: &Coordinate| Tag::parse(["a", &work.to_string()]);
         // Naming a work twice in an event does not charge it twice.
-        let flood = note(&flooder, vec![about(&flooded)?, about(&flooded)?])?;
+        let flood = note(&flooder, vec![names(&flooded)?, names(&flooded)?])?;
         for _ in 0..BUDGET {
             assert!(spent.trim(&mut filter));
             spent.charge(&filter, &flood);
@@ -1022,7 +830,7 @@ mod tests {
         assert_eq!(left, BTreeSet::from([other.to_string()]));
 
         // Once nothing is left to ask, the filter must not be sent: it would ask for everything.
-        let mut filter = untagged(&[&flooded]);
+        let mut filter = about(&[&flooded]);
         assert!(!spent.trim(&mut filter));
 
         // Most zaps go to notes: such a receipt counts against its sender without being stored.
@@ -1031,7 +839,7 @@ mod tests {
                 .tags(tags)
                 .finalize(&flooder)
         };
-        assert!(reads(&zap(vec![about(&other)?])?));
+        assert!(reads(&zap(vec![names(&other)?])?));
         assert!(!reads(&zap(vec![Tag::event(EventId::from_byte_array(
             [0; 32]
         ))])?));

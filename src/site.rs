@@ -8,12 +8,16 @@ use serde::Serialize;
 
 use crate::exclusions::Exclusions;
 use crate::files;
+use crate::follows::Follows;
 use crate::index::{ACTIONS, Author, Index, Rules};
+use crate::journal::{Entry, Journal, Step};
 use crate::list::List;
+use crate::queue::Queue;
 use crate::review::excerpt;
 
 const QUIET_WORKS_SHOWN: usize = 10;
 const MAX_URL_CHARS: usize = 500;
+const VISITS_SHOWN: usize = 100;
 
 #[derive(Serialize)]
 struct Data<'a> {
@@ -24,7 +28,6 @@ struct Data<'a> {
     seeds: &'a [PublicKey],
     exclusions: &'a Exclusions,
     min_engagers: usize,
-    candidates: usize,
     works: usize,
     events: BTreeMap<&'static str, usize>,
     /// Members and engagers. The rest of the file names a key by its position here.
@@ -86,9 +89,83 @@ struct Act {
     at: u64,
 }
 
-pub async fn run(db: &NostrLmdb, rules: &Rules, out: &Path) -> Result<()> {
+/// What was read lately, and what waits. It names the keys of the network only: next to a
+/// name, "read and not listed" would look like a verdict, and unknown is not a no.
+#[derive(Serialize)]
+struct Log {
+    generated_at: u64,
+    /// The keys of the network, seeds included.
+    network: usize,
+    /// The keys it engaged with or follows, and how many of them were never read.
+    candidates: usize,
+    unread: usize,
+    keys: Vec<Person>,
+    /// The latest first.
+    visits: Vec<Visit>,
+    /// When each key of the network was last read, by its position in `keys`.
+    read: BTreeMap<usize, Read>,
+}
+
+#[derive(Serialize)]
+struct Visit {
+    at: u64,
+    /// Keys of the network that were read, by position.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    members: Vec<usize>,
+    /// Keys that joined the network.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    joined: Vec<usize>,
+    #[serde(skip_serializing_if = "is_zero")]
+    candidates: usize,
+    /// How many of the candidates published a work.
+    #[serde(skip_serializing_if = "is_zero")]
+    published: usize,
+    #[serde(skip_serializing_if = "is_zero")]
+    reported: usize,
+}
+
+#[derive(Serialize)]
+struct Read {
+    activity: Option<Timestamp>,
+    follows: Option<Timestamp>,
+    relays: Option<Timestamp>,
+}
+
+pub async fn run(
+    db: &NostrLmdb,
+    follows: &Follows,
+    rules: &Rules,
+    journal: &Journal,
+    out: &Path,
+) -> Result<()> {
+    let (indexes, network) = Index::all(db, rules).await?;
+    let queue = Queue::new(db, follows, &indexes, &network, &rules.exclusions).await?;
+    write(db, rules, &indexes, &queue, journal, out).await?;
+    for index in &indexes {
+        eprintln!(
+            "{}: {} {}, {} more with too few independent keys",
+            out.join(format!("{}.json", index.list.id())).display(),
+            index.members().len(),
+            index.list.people(),
+            index.unlisted().len(),
+        );
+    }
+    Ok(())
+}
+
+pub async fn write(
+    db: &NostrLmdb,
+    rules: &Rules,
+    indexes: &[Index],
+    queue: &Queue,
+    journal: &Journal,
+    out: &Path,
+) -> Result<()> {
     std::fs::create_dir_all(out)?;
-    for (list, index) in List::ALL.into_iter().zip(Index::all(db, rules).await?) {
+    let log = log(db, rules, queue, journal).await?;
+    files::replace(&out.join("journal.json"), &serde_json::to_vec(&log)?)?;
+    for index in indexes {
+        let list = index.list;
         let members = index.members();
         let unlisted = index.unlisted();
 
@@ -116,7 +193,6 @@ pub async fn run(db: &NostrLmdb, rules: &Rules, out: &Path) -> Result<()> {
             seeds: &rules.seeds,
             exclusions: &rules.exclusions,
             min_engagers: rules.min_engagers,
-            candidates: index.authors.len(),
             works: index.work_count(),
             events: list
                 .actions()
@@ -130,15 +206,62 @@ pub async fn run(db: &NostrLmdb, rules: &Rules, out: &Path) -> Result<()> {
 
         let path = out.join(format!("{}.json", list.id()));
         files::replace(&path, &serde_json::to_vec(&data)?)?;
-        eprintln!(
-            "{}: {} {}, {} more with too few independent keys",
-            path.display(),
-            data.members.len(),
-            list.people(),
-            data.unlisted.len(),
-        );
     }
     Ok(())
+}
+
+async fn log(db: &NostrLmdb, rules: &Rules, queue: &Queue, journal: &Journal) -> Result<Log> {
+    let keys = profiles(db, queue.members.clone()).await?;
+    let positions: HashMap<PublicKey, usize> = keys
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (p.pubkey, i))
+        .collect();
+
+    // Everything that one visit wrote down carries the time it started.
+    let visits = journal.entries().chunk_by(|a, b| a.at == b.at).rev();
+    let visits = visits.filter_map(|entries| {
+        let done = |step| entries.iter().filter(move |entry| entry.step == step);
+        let place = |entry: &Entry| positions.get(&entry.key).copied();
+        let read: BTreeSet<PublicKey> = done(Step::Activity).map(|entry| entry.key).collect();
+        // Only the works of a candidate are read, and it may have joined since.
+        let candidates = done(Step::Works).filter(|entry| !read.contains(&entry.key));
+        let visit = Visit {
+            at: entries[0].at.as_secs(),
+            members: done(Step::Activity).filter_map(place).collect(),
+            joined: done(Step::Joined)
+                .filter(|entry| !rules.seeds.contains(&entry.key))
+                .filter_map(place)
+                .collect(),
+            candidates: candidates.clone().count(),
+            published: candidates.filter(|entry| entry.found > 0).count(),
+            reported: done(Step::Reports).count(),
+        };
+        let keys = visit.members.len() + visit.joined.len();
+        (keys + visit.candidates + visit.reported > 0).then_some(visit)
+    });
+
+    let last = |key, step| journal.last(key, step).map(|entry| entry.at);
+    let read = queue.members.iter().filter_map(|key| {
+        let read = Read {
+            activity: last(key, Step::Activity),
+            follows: last(key, Step::Follows),
+            relays: last(key, Step::Relays),
+        };
+        Some((*positions.get(key)?, read))
+    });
+    let candidates = queue.engaged.iter().chain(queue.followed.keys());
+    Ok(Log {
+        generated_at: Timestamp::now().as_secs(),
+        network: queue.members.len(),
+        candidates: queue.engaged.len() + queue.followed.len(),
+        unread: candidates
+            .filter(|key| journal.last(key, Step::Works).is_none())
+            .count(),
+        visits: visits.take(VISITS_SHOWN).collect(),
+        read: read.collect(),
+        keys,
+    })
 }
 
 fn member(
@@ -269,7 +392,9 @@ mod tests {
             },
             min_engagers: 1,
         };
-        run(&db, &rules, &out).await?;
+        let follows = Follows::open(&path.join("follows"))?;
+        let journal = Journal::load(&path.join("journal.jsonl"))?;
+        run(&db, &follows, &rules, &journal, &out).await?;
         let themes: serde_json::Value =
             serde_json::from_slice(&std::fs::read(out.join("themes.json"))?)?;
         let key =
@@ -336,7 +461,9 @@ mod tests {
             exclusions: Exclusions::default(),
             min_engagers: 2,
         };
-        run(&db, &rules, &out).await?;
+        let follows = Follows::open(&path.join("follows"))?;
+        let journal = Journal::load(&path.join("journal.jsonl"))?;
+        run(&db, &follows, &rules, &journal, &out).await?;
         let themes: serde_json::Value =
             serde_json::from_slice(&std::fs::read(out.join("themes.json"))?)?;
         let key =

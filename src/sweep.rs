@@ -1,0 +1,80 @@
+use std::collections::HashSet;
+
+use anyhow::Result;
+use nostr_lmdb::NostrLmdb;
+use nostr_sdk::prelude::*;
+
+use crate::index::{ENGAGEMENT, Index, signed};
+use crate::list::List;
+use crate::network::Network;
+use crate::queue::Queue;
+use crate::store::scan;
+
+const IDS_PER_REQUEST: usize = 500;
+
+/// Deletes what proves nothing. What stays is what the network signed, the works it engaged
+/// with, the reports on the keys it reported, and who all of these people are.
+pub async fn sweep(
+    db: &NostrLmdb,
+    indexes: &[Index],
+    network: &Network,
+    queue: &Queue,
+) -> Result<usize> {
+    let engaged_with: HashSet<&Coordinate> = indexes
+        .iter()
+        .filter(|index| index.list != List::Reporters)
+        .flat_map(|index| index.authors.values())
+        .flat_map(|author| author.engagement.iter().chain(&author.set_aside))
+        .filter(|engagement| network.contains(&engagement.engager))
+        .map(|engagement| &engagement.work)
+        .collect();
+
+    let mut useless = Vec::new();
+    let people = Filter::new().kinds([Kind::Metadata, Kind::RelayList]);
+    let shown = |key: &PublicKey| {
+        network.contains(key) || queue.engaged.contains(key) || queue.reporters.contains(key)
+    };
+    let mut sort = |event: &Event, useful: bool| {
+        if !useful {
+            useless.push(event.id);
+        }
+    };
+    scan(db, people, |event| sort(&event, shown(&event.pubkey))).await?;
+    for list in List::ALL {
+        let judge = |event: Event| {
+            let of_the_network = network.contains(&event.pubkey);
+            let useful = of_the_network
+                || match list {
+                    List::Reporters => {
+                        let mut reported = event.tags.public_keys();
+                        reported.any(|key| queue.reported.contains(&key))
+                    }
+                    _ => event
+                        .coordinate()
+                        .is_some_and(|work| engaged_with.contains(&work)),
+                };
+            sort(&event, useful);
+        };
+        scan(db, Filter::new().kind(list.kind()), judge).await?;
+    }
+    for (action, kind, [address, _]) in ENGAGEMENT {
+        let judge = |event: Event| {
+            let useful = signed(action, &event).is_some_and(|event| {
+                let works = event.tags.iter().filter(|tag| tag.kind() == address);
+                let works =
+                    works.filter_map(|tag| Coordinate::from_kpi_format(tag.content()?).ok());
+                let authors: Vec<PublicKey> = works.map(|work| work.public_key).collect();
+                // No one counts for their own work: maintainers send themselves many patches.
+                let others = authors.is_empty() || authors.iter().any(|key| *key != event.pubkey);
+                others && network.contains(&event.pubkey)
+            });
+            sort(&event, useful);
+        };
+        scan(db, Filter::new().kind(kind), judge).await?;
+    }
+
+    for ids in useless.chunks(IDS_PER_REQUEST) {
+        db.delete(Filter::new().ids(ids.iter().copied())).await?;
+    }
+    Ok(useless.len())
+}
