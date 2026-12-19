@@ -1,12 +1,8 @@
 agate.example.com {
-	# The relay shares the address of the website.
-	@websocket {
-		header Connection *Upgrade*
-		header Upgrade websocket
-	}
-	@nip11 header Accept *application/nostr+json*
-	reverse_proxy @websocket 127.0.0.1:7777
-	reverse_proxy @nip11 127.0.0.1:7777
+	# The relay shares the address of the website. Some clients write `Connection: upgrade`
+	# in lowercase, so the key that each of them sends tells better.
+	@relay `header({"Sec-WebSocket-Key": "*"}) || header({":protocol": "websocket"}) || header({"Accept": "*application/nostr+json*"})`
+	reverse_proxy @relay 127.0.0.1:7777
 
 	root * /var/lib/agate/site
 	encode
