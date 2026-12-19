@@ -17,11 +17,11 @@ use crate::list::List;
 use crate::network::Network;
 use crate::queue::Queue;
 use crate::review::excerpt;
+use crate::store;
 
 /// The largest halos hold tens of thousands of keys, and few readers go past the first ones.
 const HALO_PAGE: usize = 1_000;
 const QUIET_WORKS_SHOWN: usize = 10;
-const PROFILES_AT_ONCE: usize = 1_000;
 const MAX_URL_CHARS: usize = 500;
 const VISITS_SHOWN: usize = 100;
 /// Enough of a key, in hex, to tell it from any other.
@@ -733,14 +733,8 @@ async fn profiles(db: &NostrLmdb, people: BTreeSet<PublicKey>) -> Result<Vec<Per
     let line = |text: Option<String>| text.map(|t| excerpt(&t)).filter(|t| !t.is_empty());
     let people: Vec<PublicKey> = people.into_iter().collect();
     let mut persons = Vec::new();
-    for keys in people.chunks(PROFILES_AT_ONCE) {
-        let filter = Filter::new().kind(Kind::Metadata).authors(keys.to_vec());
-        let stored = db.query(filter).await?.into_iter();
-        let metadata = stored.filter_map(|profile| {
-            let metadata = Metadata::from_json(&profile.content).ok()?;
-            Some((profile.pubkey, metadata))
-        });
-        let mut metadata: HashMap<PublicKey, Metadata> = metadata.collect();
+    for keys in people.chunks(store::PROFILES_AT_ONCE) {
+        let mut metadata = store::profiles(db, keys).await?;
         persons.extend(keys.iter().map(|pubkey| {
             let profile = metadata.remove(pubkey).unwrap_or_default();
             Person {

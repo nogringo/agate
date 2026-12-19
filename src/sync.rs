@@ -10,6 +10,7 @@ use nostr_lmdb::NostrLmdb;
 use nostr_sdk::prelude::*;
 
 use crate::circles::Circles;
+use crate::directory::Directory;
 use crate::follows::Follows;
 use crate::index::{GIT, Index, Rules, patch_subject};
 use crate::journal::{DAY, Entry, Journal, MONTH, Step, WEEK};
@@ -77,6 +78,10 @@ fn done_by(keys: &[PublicKey]) -> Vec<Filter> {
             SingleLetterTag::LOWERCASE_K,
             named(&[&GIT[..], &[Kind::Comment]].concat()),
         ),
+        // The reports that their author took back (NIP-09). The store drops them.
+        Filter::new()
+            .kind(Kind::EventDeletion)
+            .custom_tags(SingleLetterTag::LOWERCASE_K, named(&[Kind::Reporting])),
     ];
     let engagement = engagement.map(|filter| filter.authors(keys.iter().copied()));
     // A zap receipt is signed by the wallet service. It names the sender in `P`, when it
@@ -275,6 +280,8 @@ impl Cursor {
 
 /// Where a sync starts from, and how far it goes.
 pub struct Scope<'a> {
+    /// The folder of the event store.
+    pub store: &'a Path,
     /// The relays of the command line, asked about every key.
     pub relays: &'a [RelayUrl],
     pub rules: &'a Rules,
@@ -350,6 +357,7 @@ pub async fn run(
                     false => "every key was read recently",
                 }
             );
+            Directory::new(db, &lists).await?.save(scope.store)?;
             if let Some(out) = scope.site {
                 site::write_around(db, &lists, out).await?;
             }

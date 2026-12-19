@@ -76,7 +76,7 @@ It takes the keys in this order:
 4. Everyone else around the lists, every month, the most followed first: their profile (`kind:0`) and their relays.
 5. The keys that the network follows, the most followed first: every week for those who published a work, every month for the others. Being followed gets a key read, and into a halo. It never counts for a list of works.
 
-What a key of the network signed is its works: articles (`kind:30023`), specs (`kind:30817`), themes (`kind:36767`), git repositories (`kind:30617`), wiki articles (`kind:30818`) and apps (`kind:32267`). Its reports (`kind:1984`). And what it did with the works of others: NIP-22 comments, reactions that carry a `k` tag, the issues, patches and pull requests it sent to a repository (NIP-34), and the zaps it sent. A zap receipt is signed by the wallet service, so it is asked for by the `P` tag that names the sender, and it counts for the key that signed the zap request inside. It also asks for what a key of the network answered to the people who engage: comments on their issues and patches, and reactions to these or to their comments. Of the keys outside the network, `sync` only asks for the works, and for the follow list of those who engage.
+What a key of the network signed is its works: articles (`kind:30023`), specs (`kind:30817`), themes (`kind:36767`), git repositories (`kind:30617`), wiki articles (`kind:30818`) and apps (`kind:32267`). Its reports (`kind:1984`), and the deletions (`kind:5`) of those it took back. And what it did with the works of others: NIP-22 comments, reactions that carry a `k` tag, the issues, patches and pull requests it sent to a repository (NIP-34), and the zaps it sent. A zap receipt is signed by the wallet service, so it is asked for by the `P` tag that names the sender, and it counts for the key that signed the zap request inside. It also asks for what a key of the network answered to the people who engage: comments on their issues and patches, and reactions to these or to their comments. Of the keys outside the network, `sync` only asks for the works, and for the follow list of those who engage.
 
 Nothing sets a `kind:1` reply or a reaction without a `k` tag apart from the rest of what a key wrote, so `sync` asks for them by work. Zap receipts that do not name their sender are asked for by work too. For the works of a key of the network, it then asks for the engagement of everyone: that is how the people who engage are found. The engagement of the network is asked for on its own first, so a flood cannot hide it.
 
@@ -114,7 +114,7 @@ npub1... reports # stays listed, but reports people who did nothing wrong
 
 A git developer is someone who announced a repository that others work with: the people who only send patches are with the people who engage with repositories. An app is a software application event (`kind:32267`), not a NIP-89 handler (`kind:31990`): most of those announce a DVM or a short-lived service.
 
-Gaps remain. The people who only read count for no one, which leaves out the authors that only they engaged with. A follow costs less than an engagement: a member who follows back everyone who follows them gives each of these keys half of what a halo asks for, and `engagement` in the exclusions is the way to stop it. The halo of the people who engage costs even less: two accounts that each comment on a work, and that two keys of the network follow back, can put any key in it. It says that people who take part in a subject know this key, and no more. Someone who engages and that no one follows or answers stays unknown, as a newcomer does until a second key of the network notices them. Nothing checks what a key of the network reports: a single report, fair or not, makes it a reporter until it is taken off by hand. Any engagement but a `-` reaction counts, a comment that calls the work spam included, and so does an answer to someone else in the comments under a work. An engagement that was deleted still counts, since `sync` does not download deletions.
+Gaps remain. The people who only read count for no one, which leaves out the authors that only they engaged with. A follow costs less than an engagement: a member who follows back everyone who follows them gives each of these keys half of what a halo asks for, and `engagement` in the exclusions is the way to stop it. The halo of the people who engage costs even less: two accounts that each comment on a work, and that two keys of the network follow back, can put any key in it. It says that people who take part in a subject know this key, and no more. Someone who engages and that no one follows or answers stays unknown, as a newcomer does until a second key of the network notices them. Nothing checks what a key of the network reports: a single report, fair or not, makes it a reporter until it is taken off by hand. Any engagement but a `-` reaction counts, a comment that calls the work spam included, and so does an answer to someone else in the comments under a work. An engagement that was deleted still counts, since `sync` only downloads the deletions of reports, and only those that say so in a `k` tag.
 
 Reading a few keys at a time has gaps of its own. A key that the network neither engaged with nor follows is never read. And a `kind:1` reply does not say that it is about a work, so it counts from the next visit to the author, which can take a month for a followed key that had published nothing. An engagement from outside the network that names a work by its event id alone is not found, nor is the reaction of a key of the network to a `kind:1` reply, unless it names the work too.
 
@@ -131,9 +131,25 @@ Then open http://localhost:8000. To put it online, run `site` and upload the `si
 
 The people around the lists are many, so they come in files that the page reads when it needs them: one per list for those who engage, pages of 1,000 keys for a halo, and one file per first byte of a key to look a key up. `halo/articles.json` in `site/data` holds the keys of a whole halo with how many follow each, `halo/articles-engagers.json` those of the halo of the people who engage, and so on for the other lists.
 
+## Relay
+
+`relay` serves part of the store as a read-only Nostr relay: the profiles (`kind:0`), the relay lists (`kind:10002`) and the reports (`kind:1984`). An app adds its address and needs no list: what comes back is already sorted.
+
+```sh
+cargo run --release -- relay
+```
+
+It listens on `ws://127.0.0.1:7777`, or on the address that `--listen` gives. The profiles and the relay lists are those of the network, of the people who engage and of the halos. The reports are those of the reporters, so asking for the reports on a key (`#p`) brings back only what the network signed. The relay serves nothing else: the store does not keep the text of the works, and they would not match their signature.
+
+Add `search` to a filter to find people by name or by NIP-05 address (NIP-50). The exact names come first, then the names that start with the search, and among equals the most followed by the people on the lists and those who engage. Most copies of a known name are missing, since hardly anyone follows them. Nothing checks the NIP-05 addresses.
+
+A key that is not on the relay is unknown, and unknown is not a no: an app has to keep another source for the others, newcomers first. A `sync` reads the profiles and the relay lists of the network again every week, and those of the others every month, so a newer one may be elsewhere. Nothing comes after `EOSE`: ask again to see what changed. The relay sees which keys an app asks about, and a list downloaded whole tells it nothing.
+
+`sync` can run on the same store at the same time. When it ends, it writes who the relay answers about in `directory.json`, next to the store, and the relay reads that file again within 30 seconds. Until a first `sync` ended, the relay does not start. Restart it after replacing the folder of the store.
+
 ## Server
 
-Agate is not a daemon. On a server, a timer runs a `sync` of about ten minutes every quarter of an hour, which updates the page as it goes, and a web server serves the `site` folder. `deploy/` holds a systemd service with its timer, and a Caddyfile.
+The lists need no daemon. On a server, a timer runs a `sync` of about ten minutes every quarter of an hour, which updates the page as it goes, and a web server serves the `site` folder. `deploy/` holds a systemd service with its timer, and a Caddyfile.
 
 ```sh
 cargo build --release
@@ -153,5 +169,13 @@ sudo systemctl enable --now agate.timer
 ```
 
 A sync that fails shows in `systemctl status agate` and in `journalctl -u agate`, and the page keeps the lists of the last one that worked. For the web server, put your domain in `deploy/Caddyfile` and give it to Caddy.
+
+The relay is the only part that keeps running. Once a first `sync` ended, start it: the Caddyfile serves it at the address of the website, `wss://` and your domain.
+
+```sh
+sudo cp deploy/agate-relay.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now agate-relay.service
+```
 
 Exclusions go in `/var/lib/agate/exclusions.txt`, and the next run of the timer applies them.

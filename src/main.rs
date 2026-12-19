@@ -1,5 +1,6 @@
 mod authors;
 mod circles;
+mod directory;
 mod exclusions;
 mod files;
 mod follows;
@@ -10,6 +11,7 @@ mod network;
 mod outbox;
 mod people;
 mod queue;
+mod relay;
 mod review;
 mod seeds;
 mod site;
@@ -17,6 +19,7 @@ mod store;
 mod sweep;
 mod sync;
 
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -132,6 +135,13 @@ enum Command {
         #[arg(long, default_value = "site/data")]
         out: PathBuf,
     },
+    /// Serve the profiles, the relay lists and the reports of the people around the lists as
+    /// a read-only Nostr relay, with search
+    Relay {
+        /// Where to listen. A web server in front of it takes care of TLS
+        #[arg(long, default_value = "127.0.0.1:7777")]
+        listen: SocketAddr,
+    },
 }
 
 #[tokio::main]
@@ -157,6 +167,7 @@ async fn main() -> Result<()> {
         } => {
             let _lock = files::lock(&cli.db.join("sync.lock"))?;
             let scope = sync::Scope {
+                store: &cli.db,
                 relays: &relays,
                 rules,
                 outbox: !no_outbox,
@@ -178,5 +189,6 @@ async fn main() -> Result<()> {
         Command::Site { out } => {
             site::run(&db, &follows()?, rules, &Journal::load(&journal)?, &out).await
         }
+        Command::Relay { listen } => relay::run(db, &cli.db, listen).await,
     }
 }
