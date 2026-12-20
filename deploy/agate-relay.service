@@ -1,5 +1,5 @@
 [Unit]
-Description=Agate relay: serve the profiles, the relay lists and the reports of the people around the lists
+Description=Agate relay: serve the profiles, the relay lists and the reports of the list and its halo
 Wants=network-online.target
 After=network-online.target
 

@@ -14,3 +14,5 @@ nostr-sdk = "0.45.7"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
+# 3.6 replaces ring, which the relay connections use, with aws-lc: a second TLS library in C.
+ureq = { version = "~3.5.2", default-features = false, features = ["rustls"] }

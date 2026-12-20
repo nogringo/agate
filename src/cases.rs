@@ -5,10 +5,7 @@ use nostr_lmdb::NostrLmdb;
 use nostr_sdk::prelude::*;
 use serde::Serialize;
 
-use crate::index::{Rules, reason};
-use crate::network::Network;
-use crate::queue::Queue;
-use crate::review::excerpt;
+use crate::lists::Lists;
 use crate::store::scan;
 
 /// The NIP-32 namespace of the opinions. `site/opinions.js` signs them.
@@ -16,9 +13,13 @@ pub const NAMESPACE: &str = "ovh.uid.agate.report";
 /// Per report, the first ones: a key costs nothing, so a flood of opinions must not fill the
 /// store. `site/app.js` says so once there are this many.
 const OUTSIDERS_KEPT: usize = 100;
+/// `site/app.js` does not let anyone write more.
+const EXCERPT_CHARS: usize = 280;
+/// The report types of NIP-56 are one word long.
+const REASON_CHARS: usize = 32;
 
-/// The reports of the network on the people that Agate knows, and what everyone thinks of
-/// them. There is nothing to decide about the other keys, which are on no list.
+/// The reports of the people on the list about those that Agate knows, and what everyone
+/// thinks of them. There is nothing to decide about the other keys.
 #[derive(Default)]
 pub struct Cases {
     /// The reports on each person, the oldest first.
@@ -95,23 +96,16 @@ fn named<T, E>(event: &Event, name: &str, parse: fn(&str) -> Result<T, E>) -> Ve
 }
 
 impl Cases {
-    pub async fn new(
-        db: &NostrLmdb,
-        network: &Network,
-        queue: &Queue,
-        rules: &Rules,
-    ) -> Result<Self> {
+    pub async fn new(db: &NostrLmdb, lists: &Lists<'_>) -> Result<Self> {
         type Reason = (PublicKey, Option<String>);
         let mut filed: BTreeMap<PublicKey, BTreeMap<Reason, Vec<Filed>>> = BTreeMap::new();
         let open = |event: Event| {
-            if !network.contains(&event.pubkey) || rules.exclusions.reports.contains(&event.pubkey)
-            {
+            if !lists.reports(&event.pubkey) {
                 return;
             }
             let reported: BTreeSet<PublicKey> = named(&event, "p", PublicKey::from_hex)
                 .into_iter()
-                .filter(|key| *key != event.pubkey)
-                .filter(|key| queue.members.contains(key) || queue.around.contains(key))
+                .filter(|key| *key != event.pubkey && lists.knows(key))
                 .collect();
             for key in reported {
                 let reason = (event.pubkey, reason(&event).map(str::to_lowercase));
@@ -127,7 +121,7 @@ impl Cases {
         scan(db, Filter::new().kind(Kind::Reporting), open).await?;
 
         let mut cases = Self {
-            moderators: rules.moderators.clone(),
+            moderators: lists.rules.moderators.clone(),
             ..Self::default()
         };
         let mut places: HashMap<EventId, Vec<(PublicKey, usize)>> = HashMap::new();
@@ -170,10 +164,8 @@ impl Cases {
         scan(db, Filter::new().kind(Kind::Label), hear).await?;
 
         for report in cases.people.values_mut().flatten() {
-            let outside = report
-                .opinions
-                .iter()
-                .filter(|(key, _)| !network.hears(key) && !cases.moderators.contains(key));
+            let opinions = report.opinions.iter();
+            let outside = opinions.filter(|(key, _)| !names(lists, key));
             let mut outside: Vec<_> = outside.map(|(key, o)| (o.at, *key)).collect();
             outside.sort_unstable();
             for (_, key) in outside.iter().skip(OUTSIDERS_KEPT) {
@@ -181,11 +173,6 @@ impl Cases {
             }
         }
         Ok(cases)
-    }
-
-    /// Whether the opinions of `key` show with its name. The others are only counted.
-    pub fn names(&self, network: &Network, key: &PublicKey) -> bool {
-        network.hears(key) || self.moderators.contains(key)
     }
 
     /// The events that an opinion can name.
@@ -202,14 +189,37 @@ impl Cases {
     }
 }
 
+/// Whether the opinions of `key` show with its name. The others are only counted.
+pub fn names(lists: &Lists, key: &PublicKey) -> bool {
+    lists.listed.keys.contains(key) || lists.rules.moderators.contains(key)
+}
+
+/// The report type, which NIP-56 puts third in the tag of what is reported.
+fn reason(report: &Event) -> Option<&str> {
+    let reason = report
+        .tags
+        .iter()
+        .filter(|tag| ["p", "e", "x"].contains(&tag.kind()))
+        .filter_map(|tag| tag.as_slice().get(2))
+        .find(|reason| !reason.is_empty())?;
+    let end = reason.char_indices().nth(REASON_CHARS);
+    Some(&reason[..end.map_or(reason.len(), |(end, _)| end)])
+}
+
+/// The start of a text, on one line.
+pub fn excerpt(text: &str) -> String {
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    match line.char_indices().nth(EXCERPT_CHARS) {
+        Some((end, _)) => format!("{}...", &line[..end]),
+        None => line,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::circles::Circles;
-    use crate::exclusions::Exclusions;
-    use crate::follows::Follows;
-    use crate::index::Index;
-    use crate::list::List;
+    use crate::follows::Followers;
+    use crate::lists::tests::{following, listing, rules};
     use crate::sweep::sweep;
 
     fn report(by: &Keys, on: &Keys, why: &str) -> Result<Event> {
@@ -236,16 +246,6 @@ mod tests {
         let db = NostrLmdb::open(&path).await?;
         let [seed, creator, poster, stranger, unknown] = std::array::from_fn(|_| Keys::generate());
         let key = |keys: &Keys| keys.public_key();
-
-        let theme = EventBuilder::new(List::Themes.kind(), "")
-            .tag(Tag::identifier("dusk"))
-            .finalize(&creator)?;
-        let like = EventBuilder::new(Kind::Reaction, "+")
-            .tag(Tag::event(theme.id))
-            .finalize(&seed)?;
-        let follows = Follows::open(&path.join("follows"))?;
-        let list = EventBuilder::new(Kind::ContactList, "").tag(Tag::public_key(key(&poster)));
-        follows.save(&list.finalize(&creator)?)?;
 
         let on_member = report(&seed, &creator, "Spam")?;
         let on_neighbour = report(&creator, &poster, "")?;
@@ -275,27 +275,17 @@ mod tests {
             &on_unknown,
             &from_outside,
         ];
-        for event in [&theme, &like]
-            .into_iter()
-            .chain(reports)
-            .chain(kept)
-            .chain(dropped)
-        {
+        for event in reports.into_iter().chain(kept).chain(dropped) {
             db.save_event(event).await?;
         }
 
         let moderator = Keys::generate();
-        let rules = Rules {
-            seeds: vec![key(&seed)],
-            exclusions: Exclusions::default(),
-            min_engagers: 1,
-            moderators: [key(&moderator)].into(),
-        };
-        let (indexes, network) = Index::all(&db, &rules).await?;
-        let followers = follows.followers();
-        let circles = Circles::new(&db, &indexes, &network, &followers, &rules).await?;
-        let queue = Queue::new(&db, &followers, &network, &circles, &rules.exclusions).await?;
-        let cases = Cases::new(&db, &network, &queue, &rules).await?;
+        let mut rules = rules(1);
+        rules.moderators.insert(key(&moderator));
+        let listed = listing(&[&seed, &creator]);
+        let followers = Followers::from_lists(&[following(&creator, &[&poster])?]);
+        let lists = Lists::new(&listed, followers, &rules);
+        let cases = Cases::new(&db, &lists).await?;
 
         let judged = [on_member.id, on_neighbour.id, on_neighbour_note.id];
         assert_eq!(cases.events(), judged.into());
@@ -313,12 +303,12 @@ mod tests {
         assert_eq!(on(&creator), [(key(&stranger), Stance::Unjustified)]);
         assert_eq!(on(&poster), [(key(&seed), Stance::Justified)]);
 
-        sweep(&db, &indexes, &network, &circles, &queue, &cases).await?;
+        sweep(&db, &lists, &cases).await?;
         let left = db.query(Filter::new().kind(Kind::Label)).await?;
         let left: BTreeSet<EventId> = left.iter().map(|event| event.id).collect();
         assert_eq!(left, kept.map(|event| event.id).into());
 
-        // A flood from outside the network stays small, and hides no one who belongs to it.
+        // A flood from outside the list stays small, and hides no one who is on the list.
         let seed_again = opinion(&seed, "unsure", &on_neighbour, 5_000)?;
         db.save_event(&seed_again).await?;
         for at in 0..OUTSIDERS_KEPT as u64 + 20 {
@@ -327,11 +317,10 @@ mod tests {
         }
         db.save_event(&opinion(&moderator, "unjustified", &on_neighbour, 6_000)?)
             .await?;
-        let cases = Cases::new(&db, &network, &queue, &rules).await?;
+        let cases = Cases::new(&db, &lists).await?;
         let opinions = &cases.people[&key(&poster)][0].opinions;
         assert_eq!(opinions.len(), OUTSIDERS_KEPT + 2);
         assert!(opinions.contains_key(&key(&moderator)));
-        assert!(!network.contains(&key(&moderator)));
         assert_eq!(opinions[&key(&seed)].stance, Stance::Unsure);
 
         drop(db);

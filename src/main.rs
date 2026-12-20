@@ -1,25 +1,21 @@
-mod authors;
+mod allowlist;
 mod cases;
-mod circles;
 mod directory;
 mod exclusions;
 mod files;
 mod follows;
-mod index;
 mod journal;
-mod list;
-mod network;
+mod keys;
+mod lists;
 mod outbox;
-mod people;
 mod queue;
 mod relay;
-mod review;
-mod seeds;
 mod site;
 mod store;
 mod sweep;
 mod sync;
 
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -27,29 +23,26 @@ use std::time::Duration;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use nostr_lmdb::NostrLmdb;
-use nostr_sdk::prelude::RelayUrl;
+use nostr_sdk::prelude::{EventId, PublicKey, RelayUrl};
 
+use crate::allowlist::Allowlist;
+use crate::cases::Cases;
 use crate::exclusions::Exclusions;
 use crate::follows::Follows;
-use crate::index::Rules;
 use crate::journal::Journal;
-use crate::list::List;
+use crate::lists::{Lists, Rules};
 
 const DEFAULT_RELAYS: [&str; 2] = ["wss://relay.primal.net", "wss://relay.ditto.pub"];
 
 #[derive(Parser)]
-#[command(about = "Lists of Nostr public keys you can trust")]
+#[command(about = "People who take part in Nostr in good faith, and the people they follow")]
 struct Cli {
     /// Local event store
     #[arg(long, global = true, default_value = "data/events")]
     db: PathBuf,
 
-    /// Keys the network starts from, one npub per line
-    #[arg(long, global = true, default_value = "seeds.txt")]
-    seeds: PathBuf,
-
-    /// Keys taken out by hand, one per line, or with `engagement` after the key to only
-    /// stop its engagement from counting, or `reports` to only take it off the reporters
+    /// Keys kept out of the halo, one per line, or with `follows` after a key on the list to
+    /// stop its follows from counting, or `reports` to ignore its reports
     #[arg(long, global = true, default_value = "exclusions.txt")]
     exclusions: PathBuf,
 
@@ -57,11 +50,9 @@ struct Cli {
     #[arg(long, global = true, default_value = "moderators.txt")]
     moderators: PathBuf,
 
-    /// How many independent keys must engage with the work of an author: seeds and listed
-    /// keys, from outside the author's own group. Also how many must follow or answer the
-    /// people around the lists
-    #[arg(long, global = true, default_value_t = 2, value_parser = clap::value_parser!(u8).range(1..))]
-    min_engagers: u8,
+    /// How many people on the list must follow a key to put it in the halo
+    #[arg(long, global = true, default_value_t = 2, value_parser = clap::value_parser!(u16).range(1..))]
+    min_followers: u16,
 
     #[command(subcommand)]
     command: Command,
@@ -69,9 +60,14 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Read about the keys whose turn it is: the network every day, then the keys it
-    /// engaged with or follows
+    /// Download the list, then read about the keys whose turn it is: the people on the list
+    /// every day, those in the halo every month
     Sync {
+        /// Where the list is, an address or a folder that holds `pubkeys.txt`, `reviews.txt`
+        /// and `removed.txt`
+        #[arg(long, default_value = allowlist::SOURCE)]
+        allowlist: String,
+
         /// Relay to ask about every key (repeatable)
         #[arg(long = "relay", default_values = DEFAULT_RELAYS)]
         relays: Vec<RelayUrl>,
@@ -84,64 +80,24 @@ enum Command {
         #[arg(long)]
         minutes: Option<u64>,
 
-        /// Write the data of the website there after each batch of keys
+        /// Write the data of the website there at the end
         #[arg(long)]
         site: Option<PathBuf>,
     },
-    /// Build a list from the local store
-    Authors {
-        /// Which list to build
-        #[arg(long, value_enum, default_value_t = List::Articles)]
-        list: List,
-
-        /// Print the list as JSON, with the ids of the events that prove each membership
-        #[arg(long)]
-        json: bool,
-    },
-    /// Print a list as Markdown, with names, works and who engaged, to read by hand
-    Review {
-        /// Which list to print
-        #[arg(long, value_enum, default_value_t = List::Articles)]
-        list: List,
-
-        /// Only show this many authors
-        #[arg(long)]
-        limit: Option<usize>,
-    },
-    /// Print the people who engage with the works of a list, and that keys of the network
-    /// follow or answered
-    Engagers {
-        /// Which works they engage with
-        #[arg(long, value_enum, default_value_t = List::Articles)]
-        list: List,
-
-        /// Print them as JSON, with the ids of the events that prove it
-        #[arg(long)]
-        json: bool,
-    },
-    /// Print the halo of a list: the keys that several people on it follow
+    /// Print the halo as JSON: each key with the number of people on the list who follow it
     Halo {
-        /// Which list
-        #[arg(long, value_enum, default_value_t = List::Articles)]
-        list: List,
-
-        /// The halo of the people who engage with the works of the list, instead of the halo
-        /// of the list itself
+        /// Print who follows each key instead, with the id of the follow list that proves it
         #[arg(long)]
-        engagers: bool,
-
-        /// Print it as JSON, with the ids of the follow lists that prove it
-        #[arg(long)]
-        json: bool,
+        proofs: bool,
     },
-    /// Write the lists as JSON for the website in `site/`
+    /// Write the lists and the reports as JSON for the website in `site/`
     Site {
         /// Where the website reads its data
         #[arg(long, default_value = "site/data")]
         out: PathBuf,
     },
-    /// Serve the profiles, the relay lists and the reports of the people around the lists as
-    /// a read-only Nostr relay, with search
+    /// Serve the profiles, the relay lists and the reports as a read-only Nostr relay, with
+    /// search
     Relay {
         /// Where to listen. A web server in front of it takes care of TLS
         #[arg(long, default_value = "127.0.0.1:7777")]
@@ -155,17 +111,16 @@ async fn main() -> Result<()> {
     std::fs::create_dir_all(&cli.db)?;
     let db = NostrLmdb::open(&cli.db).await?;
     let rules = &Rules {
-        seeds: seeds::load(&cli.seeds)?,
         exclusions: Exclusions::load(&cli.exclusions)?,
-        min_engagers: cli.min_engagers.into(),
-        moderators: seeds::moderators(&cli.moderators)?,
+        min_followers: cli.min_followers.into(),
+        moderators: keys::load(&cli.moderators)?,
     };
-    let journal = cli.db.join("journal.jsonl");
-    // Reading all of them takes seconds, and the lists of works do not need them.
+    let copy = cli.db.join("allowlist");
     let follows = || Follows::open(&cli.db.join("follows"));
 
     match cli.command {
         Command::Sync {
+            allowlist,
             relays,
             no_outbox,
             minutes,
@@ -174,27 +129,38 @@ async fn main() -> Result<()> {
             let _lock = files::lock(&cli.db.join("sync.lock"))?;
             let scope = sync::Scope {
                 store: &cli.db,
-                relays: &relays,
+                listed: &Allowlist::update(&allowlist, &copy)?,
                 rules,
+                relays: &relays,
                 outbox: !no_outbox,
                 time: minutes.map(|minutes| Duration::from_secs(minutes * 60)),
                 site: site.as_deref(),
             };
-            sync::run(&db, &follows()?, &mut Journal::load(&journal)?, &scope).await
+            let mut journal = Journal::load(&cli.db.join("journal.jsonl"))?;
+            sync::run(&db, &follows()?, &mut journal, &scope).await
         }
-        Command::Review { list, limit } => review::run(&db, list, rules, limit).await,
-        Command::Authors { list, json } => authors::run(&db, list, rules, json).await,
-        Command::Engagers { list, json } => {
-            people::engagers(&db, &follows()?, rules, list, json).await
+        Command::Halo { proofs } => {
+            let listed = Allowlist::load(&copy)?;
+            let lists = Lists::new(&listed, follows()?.followers(), rules);
+            let halo = match proofs {
+                true => serde_json::to_string(&proven(&lists))?,
+                false => serde_json::to_string(&lists.halo)?,
+            };
+            println!("{halo}");
+            Ok(())
         }
-        Command::Halo {
-            list,
-            engagers,
-            json,
-        } => people::halo(&db, &follows()?, rules, list, engagers, json).await,
         Command::Site { out } => {
-            site::run(&db, &follows()?, rules, &Journal::load(&journal)?, &out).await
+            let listed = Allowlist::load(&copy)?;
+            let lists = Lists::new(&listed, follows()?.followers(), rules);
+            let cases = Cases::new(&db, &lists).await?;
+            site::write(&db, &lists, &cases, &out).await
         }
         Command::Relay { listen } => relay::run(db, &cli.db, listen).await,
     }
+}
+
+/// The follow list of each person on the list who follows a key, for each key of the halo.
+fn proven<'a>(lists: &'a Lists) -> BTreeMap<&'a PublicKey, BTreeMap<PublicKey, EventId>> {
+    let followers = |key| lists.followers(key).map(|by| (by.key, by.proof)).collect();
+    lists.halo.keys().map(|key| (key, followers(key))).collect()
 }

@@ -12,12 +12,9 @@ const RELAYS_PER_KEY: usize = 3;
 /// NIP-65 asks for 2 to 4 relays per marker: what follows in a longer list is not read.
 const LISTED_RELAYS: usize = 10;
 
-/// NIP-65: where each key writes its own events, and where it reads what others address to it.
+/// NIP-65: where each key writes its own events.
 #[derive(Default)]
-pub struct RelayLists {
-    pub write: HashMap<PublicKey, Vec<RelayUrl>>,
-    pub read: HashMap<PublicKey, Vec<RelayUrl>>,
-}
+pub struct RelayLists(pub HashMap<PublicKey, Vec<RelayUrl>>);
 
 impl RelayLists {
     pub async fn load(db: &NostrLmdb, keys: &[PublicKey]) -> Result<Self> {
@@ -28,22 +25,17 @@ impl RelayLists {
     }
 
     fn add(&mut self, list: &Event) {
-        let (mut write, mut read) = (Vec::new(), Vec::new());
+        let mut write = Vec::new();
         for (relay, marker) in nip65::extract_relay_list(list) {
             if !relay.scheme().is_secure() || relay.is_onion() || relay.is_local_addr() {
                 continue;
             }
             if marker != Some(RelayMetadata::Read) && !write.contains(&relay) {
-                write.push(relay.clone());
-            }
-            if marker != Some(RelayMetadata::Write) && !read.contains(&relay) {
-                read.push(relay);
+                write.push(relay);
             }
         }
         write.truncate(LISTED_RELAYS);
-        read.truncate(LISTED_RELAYS);
-        self.write.insert(list.pubkey, write);
-        self.read.insert(list.pubkey, read);
+        self.0.insert(list.pubkey, write);
     }
 }
 
@@ -57,14 +49,14 @@ pub struct Plan {
 impl Plan {
     /// `asked` are the relays that were asked about every key already.
     pub fn new<'a>(
-        lists: &HashMap<PublicKey, Vec<RelayUrl>>,
+        lists: &RelayLists,
         keys: impl IntoIterator<Item = &'a PublicKey>,
         asked: &[RelayUrl],
     ) -> Self {
         let mut by_relay: BTreeMap<&RelayUrl, Vec<PublicKey>> = BTreeMap::new();
         let mut answered: HashMap<PublicKey, usize> = HashMap::new();
         for key in keys {
-            for relay in lists.get(key).into_iter().flatten() {
+            for relay in lists.0.get(key).into_iter().flatten() {
                 if asked.contains(relay) {
                     *answered.entry(*key).or_default() += 1;
                 } else {
@@ -94,11 +86,6 @@ impl Plan {
             *self.answered.entry(*key).or_default() += 1;
         }
     }
-
-    /// Whether one relay of the key at least answered about it.
-    pub fn reached(&self, key: &PublicKey) -> bool {
-        self.answered.contains_key(key)
-    }
 }
 
 #[cfg(test)]
@@ -120,7 +107,7 @@ mod tests {
     }
 
     #[test]
-    fn splits_a_relay_list_by_marker_and_drops_what_cannot_be_reached() -> Result<()> {
+    fn keeps_the_write_relays_that_can_be_reached() -> Result<()> {
         let keys = Keys::generate();
         let list = relay_list(
             &keys,
@@ -139,12 +126,8 @@ mod tests {
         lists.add(&list);
         let key = keys.public_key();
         assert_eq!(
-            lists.write[&key],
+            lists.0[&key],
             [url("wss://both.example"), url("wss://write.example")]
-        );
-        assert_eq!(
-            lists.read[&key],
-            [url("wss://both.example"), url("wss://read.example")]
         );
         Ok(())
     }
@@ -154,7 +137,7 @@ mod tests {
         let [ann, bob, carl] = std::array::from_fn(|_| Keys::generate().public_key());
         let (seed, shared) = (url("wss://seed.example"), url("wss://shared.example"));
         let relays = |names: &[&str]| names.iter().map(|name| url(name)).collect::<Vec<_>>();
-        let lists = HashMap::from([
+        let lists = RelayLists(HashMap::from([
             (
                 ann,
                 relays(&[
@@ -172,7 +155,7 @@ mod tests {
                     "wss://b3.example",
                 ]),
             ),
-        ]);
+        ]));
 
         let mut plan = Plan::new(&lists, [&ann, &bob, &carl], &[seed]);
         let order: Vec<&RelayUrl> = plan.relays.iter().map(|(relay, _)| relay).collect();
@@ -186,6 +169,5 @@ mod tests {
         assert_eq!(plan.pending(&[ann, bob]), [bob]);
         plan.answered(&[bob]);
         assert!(plan.pending(&[ann, bob]).is_empty());
-        assert!(plan.reached(&ann) && plan.reached(&bob) && !plan.reached(&carl));
     }
 }

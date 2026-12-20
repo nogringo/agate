@@ -33,7 +33,7 @@ const SEND_TIMEOUT: Duration = Duration::from_secs(30);
 const RELOAD_EVERY: Duration = Duration::from_secs(30);
 
 const NAME: &str = "Agate";
-const DESCRIPTION: &str = "Profiles, relay lists and reports (kinds 0, 10002 and 1984) of the people on the Agate lists and around them, with search. Only the keys of the Agate network count as reporters. Read-only, and nothing comes after EOSE. A key that is not here is unknown, which is not a no: keep another source for the others.";
+const DESCRIPTION: &str = "Profiles and relay lists (kinds 0 and 10002) of the people on the Agate list and in its halo, with search, and the reports (kind 1984) that the people on the list signed. Read-only, and nothing comes after EOSE. A key that is not here is unknown, which is not a no: keep another source for the others.";
 
 struct Relay {
     db: NostrLmdb,
@@ -273,14 +273,9 @@ mod tests {
     use tokio::net::TcpStream;
 
     use super::*;
-    use crate::cases::Cases;
-    use crate::circles::Circles;
-    use crate::exclusions::Exclusions;
-    use crate::follows::Follows;
-    use crate::index::{Index, Rules};
-    use crate::list::List;
-    use crate::queue::Queue;
-    use crate::site::Lists;
+    use crate::follows::Followers;
+    use crate::lists::Lists;
+    use crate::lists::tests::{following, listing, rules};
 
     fn ids(answers: &[RelayMessage]) -> Vec<EventId> {
         let events = answers.iter().filter_map(|answer| match answer {
@@ -291,7 +286,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn serves_who_the_lists_know_and_what_the_reporters_signed() -> Result<()> {
+    async fn serves_who_the_lists_know_and_the_reports_of_the_list() -> Result<()> {
         let path =
             std::env::temp_dir().join(format!("agate-test-{}", Keys::generate().public_key()));
         let db = NostrLmdb::open(&path).await?;
@@ -301,22 +296,12 @@ mod tests {
             let profile = Metadata::new().name(name).as_json();
             EventBuilder::new(Kind::Metadata, profile).finalize(keys)
         };
-        let theme = |creator: &Keys| {
-            EventBuilder::new(List::Themes.kind(), "")
-                .tag(Tag::identifier("dusk"))
-                .finalize(creator)
-        };
-        let like = |theme: &Event| {
-            EventBuilder::new(Kind::Reaction, "+")
-                .tag(Tag::event(theme.id))
-                .finalize(&seed)
-        };
         let report = |by: &Keys, reason: &str| {
             EventBuilder::new(Kind::Reporting, reason)
                 .tag(Tag::public_key(stranger.public_key()))
                 .finalize(by)
         };
-        let (by_creator, by_avenger) = (theme(&creator)?, theme(&avenger)?);
+        let note = EventBuilder::new(Kind::TextNote, "hi").finalize(&creator)?;
         let (kept, taken_back) = (report(&seed, "spam")?, report(&seed, "mistake")?);
         let deletion = EventBuilder::new(Kind::EventDeletion, "")
             .tags([Tag::event(taken_back.id), Tag::parse(["k", "1984"])?])
@@ -324,10 +309,7 @@ mod tests {
         let (creators, posters) = (named(&creator, "Dusk")?, named(&poster, "dusky")?);
         let relays = EventBuilder::new(Kind::RelayList, "").finalize(&creator)?;
         for event in [
-            &by_creator,
-            &by_avenger,
-            &like(&by_creator)?,
-            &like(&by_avenger)?,
+            &note,
             &creators,
             &posters,
             &relays,
@@ -340,34 +322,11 @@ mod tests {
         ] {
             db.save_event(event).await?;
         }
-        let follows = Follows::open(&path.join("follows"))?;
-        let list = EventBuilder::new(Kind::ContactList, "")
-            .tag(Tag::public_key(poster.public_key()))
-            .finalize(&creator)?;
-        follows.save(&list)?;
-
-        let rules = Rules {
-            seeds: vec![seed.public_key()],
-            exclusions: Exclusions {
-                reports: BTreeSet::from([avenger.public_key()]),
-                ..Exclusions::default()
-            },
-            min_engagers: 1,
-            moderators: BTreeSet::new(),
-        };
-        let (indexes, network) = Index::all(&db, &rules).await?;
-        let followers = follows.followers();
-        let circles = Circles::new(&db, &indexes, &network, &followers, &rules).await?;
-        let queue = Queue::new(&db, &followers, &network, &circles, &rules.exclusions).await?;
-        let cases = Cases::new(&db, &network, &queue, &rules).await?;
-        let lists = Lists {
-            indexes: &indexes,
-            network: &network,
-            circles: &circles,
-            followers: &followers,
-            queue: &queue,
-            cases: &cases,
-        };
+        let mut rules = rules(1);
+        rules.exclusions.reports.insert(avenger.public_key());
+        let listed = listing(&[&seed, &creator, &avenger]);
+        let followers = Followers::from_lists(&[following(&creator, &[&poster])?]);
+        let lists = Lists::new(&listed, followers, &rules);
         let directory = Directory::new(&db, &lists).await?;
         directory.save(&path)?;
         assert_eq!(Directory::load(&path)?, directory);
@@ -389,9 +348,8 @@ mod tests {
         let about = json!({ "kinds": [1984], "#p": [stranger.public_key().to_hex()] });
         assert_eq!(ask(about).await, [kept.id]);
 
-        // The store leaves the text out of the works: they would not match their signature.
-        assert_eq!(ask(json!({ "ids": [by_creator.id.to_hex()] })).await, []);
-        assert_eq!(ask(json!({ "kinds": [36767, 7] })).await, []);
+        assert_eq!(ask(json!({ "ids": [note.id.to_hex()] })).await, []);
+        assert_eq!(ask(json!({ "kinds": [1, 7] })).await, []);
         assert_eq!(ask(json!({ "kinds": [0], "authors": [] })).await, []);
         assert_eq!(ask(json!({})).await.len(), 4);
         assert_eq!(ask(json!({ "limit": 2 })).await.len(), 2);

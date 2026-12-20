@@ -1,5 +1,5 @@
 [Unit]
-Description=Agate: read about the keys whose turn it is and update the lists
+Description=Agate: download the list, read about the keys whose turn it is and update the halo
 Wants=network-online.target
 After=network-online.target
 

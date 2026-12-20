@@ -8,7 +8,7 @@
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; connect-src 'self' wss:; img-src 'self' https:; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="no-referrer">
 <meta name="color-scheme" content="light dark">
-<meta name="description" content="Lists of Nostr public keys you can trust, with the signed events that prove each membership.">
+<meta name="description" content="People who take part in Nostr in good faith, read one by one, and the people they follow.">
 <title>Agate</title>
 <link rel="icon" href="icon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="style.css">
@@ -29,15 +29,15 @@
     </svg>
     Agate
   </a>
-  <nav id="lists" aria-label="Lists"></nav>
+  <nav id="lists" aria-label="Pages"></nav>
   <form id="lookup" role="search">
     <label class="hidden" for="q">Find a name or check a key</label>
     <input id="q" type="search" placeholder="Find a name or paste a key" autocomplete="off" autocapitalize="off" spellcheck="false">
   </form>
 </header>
 <main id="view" tabindex="-1">
-  <p class="notice">Loading the lists...</p>
-  <noscript><p class="notice">This page needs JavaScript to read the lists.</p></noscript>
+  <p class="notice">Loading the list...</p>
+  <noscript><p class="notice">This page needs JavaScript to read the list.</p></noscript>
 </main>
 <footer id="foot"></footer>
 </body>

@@ -30,10 +30,6 @@
   --reply: #7cb4dc;
   --reaction: #c24e2b;
   --zap: #e2a21f;
-  --confirmation: #7a4a8c;
-  --issue: #8a8f2a;
-  --patch: #3f7d4c;
-  --pull: #b24a78;
 
   --step--1: 0.875rem;
   --step-0: 1rem;
@@ -56,10 +52,6 @@
     --reply: #a5d0ee;
     --reaction: #e0704a;
     --zap: #edb43c;
-    --confirmation: #b48ad0;
-    --issue: #c3c75c;
-    --patch: #74b883;
-    --pull: #e083ad;
   }
 }
 
@@ -138,16 +130,19 @@ code {
   display: none !important;
 }
 
-/* Bands: one hue per thing a key can do, washed a little so neighbours stay apart. */
+/* Bands, washed a little so neighbours stay apart. The halo gets darker towards the list. */
 
 .a0 { --hue: var(--comment); }
 .a1 { --hue: var(--reply); }
 .a2 { --hue: var(--reaction); }
 .a3 { --hue: var(--zap); }
-.a4 { --hue: var(--confirmation); }
-.a5 { --hue: var(--issue); }
-.a6 { --hue: var(--patch); }
-.a7 { --hue: var(--pull); }
+.core { --hue: var(--reaction); }
+.h0 { --hue: color-mix(in oklab, var(--comment) 22%, var(--stone)); }
+.h1 { --hue: color-mix(in oklab, var(--comment) 38%, var(--stone)); }
+.h2 { --hue: color-mix(in oklab, var(--comment) 54%, var(--stone)); }
+.h3 { --hue: color-mix(in oklab, var(--comment) 70%, var(--stone)); }
+.h4 { --hue: color-mix(in oklab, var(--comment) 86%, var(--stone)); }
+.h5 { --hue: var(--comment); }
 .n0 { --hue: color-mix(in oklab, var(--soft) 55%, var(--stone)); }
 .n1 { --hue: color-mix(in oklab, var(--soft) 30%, var(--stone)); }
 .n2 { --hue: color-mix(in oklab, var(--soft) 42%, var(--stone)); }
@@ -227,35 +222,6 @@ code {
   color: var(--soft);
   font-size: var(--step--1);
   font-weight: 400;
-}
-
-/* The rings of a list: its people and their halo, those who engage and theirs. */
-
-.rings {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.25rem 1.5rem;
-  margin-top: 1.25rem;
-  border-bottom: 1px solid var(--line);
-}
-
-.rings a {
-  margin-bottom: -1px;
-  padding-block: 0.4rem;
-  border-bottom: 3px solid transparent;
-  color: var(--soft);
-  font-weight: 500;
-  text-decoration: none;
-}
-
-.rings a:hover {
-  color: var(--ink);
-}
-
-.rings a[aria-current] {
-  border-color: var(--reaction);
-  color: var(--ink);
-  font-weight: 650;
 }
 
 #lookup {
@@ -350,74 +316,6 @@ footer p {
   max-width: 44em;
 }
 
-/* Home: a stone per list */
-
-.cuts {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 2rem 1.5rem;
-}
-
-.cuts.apart {
-  grid-template-columns: minmax(0, 1fr);
-  margin-block: 2rem;
-  padding-top: 2rem;
-  border-top: 1px solid var(--line);
-}
-
-.cut {
-  display: block;
-  color: var(--ink);
-  text-decoration: none;
-}
-
-.cut .slice {
-  display: block;
-  flex: none;
-  width: min(14rem, 100%);
-  margin: -0.75rem 0 -0.25rem -1rem;
-}
-
-.apart .cut {
-  display: flex;
-  align-items: center;
-  gap: 1rem;
-}
-
-.cut h2 {
-  font-size: var(--step-2);
-  font-stretch: 85%;
-}
-
-.cut:hover h2 {
-  text-decoration: underline;
-  text-decoration-thickness: 2px;
-  text-underline-offset: 0.15em;
-}
-
-.people {
-  color: var(--soft);
-}
-
-.why {
-  max-width: 24em;
-  margin-top: 0.5rem;
-}
-
-.totals {
-  max-width: 44em;
-  margin-top: 1.5rem;
-  padding-top: 1rem;
-  border-top: 1px solid var(--line);
-  color: var(--soft);
-  text-wrap: pretty;
-}
-
-.totals strong {
-  color: var(--ink);
-  font-weight: 650;
-}
-
 /* List tools */
 
 .tools {
@@ -436,11 +334,6 @@ footer p {
   margin-right: auto;
 }
 
-.hint {
-  margin-right: 0.25rem;
-  color: var(--soft);
-}
-
 .chip {
   display: inline-flex;
   align-items: center;
@@ -448,16 +341,6 @@ footer p {
   padding: 0.3rem 0.7rem;
   border-radius: 999px;
   cursor: pointer;
-}
-
-.chip[aria-pressed="true"] {
-  border-color: var(--ink);
-  background: var(--ink);
-  color: var(--stone);
-}
-
-.chip[aria-pressed="true"] .n {
-  color: inherit;
 }
 
 .picks {
@@ -485,7 +368,6 @@ select {
   margin-top: 1rem;
 }
 
-.more.small,
 .copy {
   padding: 0.15rem 0.6rem;
   font-size: var(--step--1);
@@ -502,7 +384,7 @@ select {
 .cols,
 .row {
   display: grid;
-  grid-template-columns: 2.25rem 2.5rem minmax(0, 1fr) 8.5rem minmax(6rem, 15rem) 2.5rem;
+  grid-template-columns: 2.75rem 2.5rem minmax(0, 1fr) minmax(6rem, 15rem) 2.5rem;
   align-items: center;
   column-gap: 0.9rem;
   padding-inline: 0.5rem;
@@ -516,7 +398,14 @@ select {
 }
 
 .col-who { grid-column: 2 / 4; }
-.col-keys { grid-column: 5 / 7; }
+.col-keys { grid-column: 4 / 6; }
+
+.cols.reason,
+.row.reason {
+  grid-template-columns: 2.5rem minmax(0, 1fr) minmax(0, 1.8fr) 4.5rem;
+}
+
+.cols.reason .col-who { grid-column: 1 / 3; }
 
 .row {
   padding-block: 0.6rem;
@@ -534,7 +423,6 @@ select {
 }
 
 .rank,
-.made,
 .note {
   color: var(--soft);
   font-size: var(--step--1);
@@ -703,8 +591,38 @@ h3 {
 
 .evidence .slice {
   flex: none;
-  width: min(19rem, 100%);
-  margin-left: -1.25rem;
+  width: min(24rem, 100%);
+  margin-left: -1.75rem;
+}
+
+.part {
+  display: block;
+  margin-bottom: 1.5rem;
+  color: var(--ink);
+  text-decoration: none;
+}
+
+.part p {
+  margin-top: 0.3rem;
+}
+
+.part:hover h2 {
+  text-decoration: underline;
+  text-decoration-thickness: 2px;
+  text-underline-offset: 0.15em;
+}
+
+.part .n {
+  font-size: var(--step-2);
+  font-stretch: 85%;
+  letter-spacing: 0;
+}
+
+.links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem 1.5rem;
+  margin-top: 0.9rem;
 }
 
 .reading {
@@ -740,8 +658,7 @@ h3 {
   font-size: var(--step--1);
 }
 
-.engagers,
-.works {
+.engagers {
   max-width: 50rem;
 }
 
@@ -750,10 +667,6 @@ h3 {
   border-bottom: 1px solid var(--line);
   scroll-margin-block: 4rem;
   transition: background-color 0.4s;
-}
-
-.engager.lit {
-  background: color-mix(in oklab, var(--zap) 22%, var(--stone));
 }
 
 .by {
@@ -770,11 +683,6 @@ h3 {
 
 .acts {
   margin: 0.5rem 0 0 3.25rem;
-}
-
-.acts.flush {
-  max-width: 50rem;
-  margin-left: 0.5rem;
 }
 
 .sum.spaced {
@@ -821,188 +729,6 @@ q {
   color: var(--soft);
   font-size: var(--step--1);
   white-space: nowrap;
-}
-
-.more.small {
-  margin: 0.25rem 0 0 3.25rem;
-}
-
-.works li {
-  display: flex;
-  justify-content: space-between;
-  align-items: baseline;
-  gap: 1rem;
-  padding: 0.45rem 0.5rem;
-  border-bottom: 1px solid var(--line);
-}
-
-.works a {
-  overflow-wrap: anywhere;
-}
-
-.tally,
-.rest {
-  color: var(--soft);
-  font-size: var(--step--1);
-  white-space: nowrap;
-}
-
-.visit {
-  display: grid;
-  grid-template-columns: 8.5rem minmax(0, 1fr);
-  gap: 0 1rem;
-  padding: 0.55rem 0.5rem;
-  border-bottom: 1px solid var(--line);
-  overflow-wrap: anywhere;
-}
-
-.visits {
-  max-width: 50rem;
-}
-
-/* Journal: how the network grew */
-
-.growth {
-  max-width: 50rem;
-  margin: 2.5rem 0 0;
-}
-
-.growth figcaption {
-  font-size: var(--step-1);
-  font-weight: 650;
-}
-
-.plot {
-  position: relative;
-  height: 13rem;
-  margin: 2rem 3.75rem 2.25rem 3rem;
-  touch-action: pan-y;
-}
-
-.plot svg {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  overflow: visible;
-}
-
-.plot .line {
-  fill: none;
-  stroke: var(--rind);
-  stroke-width: 2px;
-  stroke-linejoin: round;
-  stroke-linecap: round;
-  vector-effect: non-scaling-stroke;
-}
-
-.plot .area {
-  fill: var(--rind);
-  opacity: 0.1;
-}
-
-.level,
-.moment,
-.cursor,
-.dot,
-.total,
-.tip {
-  position: absolute;
-  pointer-events: none;
-}
-
-.level {
-  inset-inline: 0;
-  border-top: 1px solid var(--line);
-}
-
-.level span {
-  position: absolute;
-  right: 100%;
-  margin-right: 0.6rem;
-  transform: translateY(-50%);
-}
-
-.level,
-.moment {
-  color: var(--soft);
-  font-size: var(--step--1);
-  white-space: nowrap;
-}
-
-.moment {
-  top: 100%;
-  margin-top: 0.4rem;
-  transform: translateX(-50%);
-}
-
-.cursor {
-  inset-block: 0;
-  border-left: 1px solid var(--soft);
-}
-
-.dot {
-  width: 12px;
-  height: 12px;
-  margin: -6px 0 0 -6px;
-  border: 2px solid var(--stone);
-  border-radius: 50%;
-  background: var(--rind);
-}
-
-.total {
-  left: 100%;
-  margin-left: 0.75rem;
-  font-weight: 650;
-  transform: translateY(-50%);
-}
-
-.tip {
-  bottom: 100%;
-  margin-bottom: 0.25rem;
-  color: var(--soft);
-  font-size: var(--step--1);
-  white-space: nowrap;
-}
-
-.tip.before {
-  transform: translateX(-100%);
-}
-
-.tip strong {
-  color: var(--ink);
-  font-size: var(--step-0);
-  font-weight: 650;
-}
-
-.growth summary {
-  width: fit-content;
-  color: var(--soft);
-  font-size: var(--step--1);
-  cursor: pointer;
-}
-
-.growth table {
-  margin-top: 0.5rem;
-  border-collapse: collapse;
-  font-size: var(--step--1);
-}
-
-.growth th,
-.growth td {
-  padding: 0.3rem 2rem 0.3rem 0;
-  border-bottom: 1px solid var(--line);
-  text-align: left;
-}
-
-.growth :is(th, td):last-child {
-  padding-right: 0;
-  text-align: right;
-}
-
-.stamp {
-  color: var(--soft);
-  font-size: var(--step--1);
 }
 
 /* Moderation: the reports on a person, and what people think of them */
@@ -1196,8 +922,7 @@ textarea {
 }
 
 @media (prefers-reduced-motion: no-preference) {
-  .evidence .band,
-  .cut .band {
+  .evidence .band {
     animation: deposit 0.45s both;
   }
 
@@ -1224,10 +949,6 @@ textarea {
     display: none;
   }
 
-  .made {
-    text-align: right;
-  }
-
   .strip-track {
     grid-column: 1 / 3;
   }
@@ -1236,7 +957,16 @@ textarea {
     grid-template-columns: 2.5rem minmax(0, 1fr);
   }
 
-  .row.result .note {
+  .row.reason {
+    grid-template-columns: 2.5rem minmax(0, 1fr) auto;
+  }
+
+  .row.reason .keys {
+    grid-area: 1 / 3;
+  }
+
+  .row.result .note,
+  .row.reason .note {
     grid-column: 2;
   }
 
@@ -1248,17 +978,8 @@ textarea {
     flex-direction: column;
   }
 
-  .acts,
-  .more.small {
+  .acts {
     margin-left: 0;
-  }
-
-  .visit {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
-  .moment.spare {
-    display: none;
   }
 
   .act {
@@ -1271,13 +992,5 @@ textarea {
 
   .evidence .slice {
     margin-left: -0.75rem;
-  }
-
-  .cuts {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-
-  .apart .cut {
-    display: block;
   }
 }

@@ -1,81 +1,91 @@
-use std::collections::HashSet;
-
 use anyhow::Result;
 use nostr_lmdb::NostrLmdb;
 use nostr_sdk::prelude::*;
 
 use crate::cases::Cases;
-use crate::circles::{Circles, may_answer};
-use crate::index::{ENGAGEMENT, Index, signed};
-use crate::list::List;
-use crate::network::Network;
-use crate::queue::Queue;
+use crate::lists::Lists;
 use crate::store::scan;
 
 const IDS_PER_REQUEST: usize = 500;
 
-/// Deletes what proves nothing. What stays is what the network signed, the works it engaged
-/// with, what the people around the lists did with these works, who all of them are, and the
-/// opinions on the reports.
-pub async fn sweep(
-    db: &NostrLmdb,
-    indexes: &[Index],
-    network: &Network,
-    circles: &Circles<'_>,
-    queue: &Queue,
-    cases: &Cases,
-) -> Result<usize> {
-    let engaged_with: HashSet<&Coordinate> = indexes
-        .iter()
-        .filter(|index| index.list != List::Reporters)
-        .flat_map(|index| index.authors.values())
-        .flat_map(|author| author.engagement.iter().chain(&author.set_aside))
-        .filter(|engagement| network.contains(&engagement.engager))
-        .map(|engagement| &engagement.work)
-        .collect();
-
+/// Deletes what is of no use any more. What stays is who the people on the list and in the
+/// halo are, the reports of the list, and the opinions on them.
+pub async fn sweep(db: &NostrLmdb, lists: &Lists<'_>, cases: &Cases) -> Result<usize> {
+    let opinions = cases.proofs();
     let mut useless = Vec::new();
-    let people = Filter::new().kinds([Kind::Metadata, Kind::RelayList]);
-    let mut sort = |event: &Event, useful: bool| {
+    let judge = |event: Event| {
+        let by = &event.pubkey;
+        let useful = match event.kind {
+            Kind::Metadata => lists.knows(by) || cases.moderators.contains(by),
+            Kind::RelayList => lists.knows(by),
+            Kind::Reporting | Kind::EventDeletion => lists.listed.keys.contains(by),
+            Kind::Label => opinions.contains(&event.id),
+            _ => false,
+        };
         if !useful {
             useless.push(event.id);
         }
     };
-    let judge = |event: Event| {
-        let moderates = cases.moderators.contains(&event.pubkey);
-        sort(&event, queue.keeps(&event.pubkey) || moderates);
-    };
-    scan(db, people, judge).await?;
-    for list in List::ALL {
-        let judge = |event: Event| {
-            let work = event.coordinate();
-            let engaged = work.is_some_and(|work| engaged_with.contains(&work));
-            sort(&event, network.contains(&event.pubkey) || engaged);
-        };
-        scan(db, Filter::new().kind(list.kind()), judge).await?;
-    }
-    let proofs = circles.proofs();
-    for (action, kind, [address, _]) in ENGAGEMENT {
-        let judge = |event: Event| {
-            let of_the_network = signed(action, &event).is_some_and(|event| {
-                let works = event.tags.iter().filter(|tag| tag.kind() == address);
-                let works =
-                    works.filter_map(|tag| Coordinate::from_kpi_format(tag.content()?).ok());
-                let authors: Vec<PublicKey> = works.map(|work| work.public_key).collect();
-                // No one counts for their own work: maintainers send themselves many patches.
-                let others = authors.is_empty() || authors.iter().any(|key| *key != event.pubkey);
-                network.contains(&event.pubkey) && (others || may_answer(&event, network))
-            });
-            sort(&event, of_the_network || proofs.contains(&event.id));
-        };
-        scan(db, Filter::new().kind(kind), judge).await?;
-    }
-    let opinions = cases.proofs();
-    let judge = |event: Event| sort(&event, opinions.contains(&event.id));
-    scan(db, Filter::new().kind(Kind::Label), judge).await?;
+    scan(db, Filter::new(), judge).await?;
 
     for ids in useless.chunks(IDS_PER_REQUEST) {
         db.delete(Filter::new().ids(ids.iter().copied())).await?;
     }
     Ok(useless.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::*;
+    use crate::follows::Followers;
+    use crate::lists::tests::{following, listing, rules};
+
+    #[tokio::test]
+    async fn only_keeps_what_the_lists_need() -> Result<()> {
+        let path =
+            std::env::temp_dir().join(format!("agate-test-{}", Keys::generate().public_key()));
+        let db = NostrLmdb::open(&path).await?;
+        let [ann, poster, stranger, moderator] = std::array::from_fn(|_| Keys::generate());
+        let profile = |of: &Keys| EventBuilder::new(Kind::Metadata, "{}").finalize(of);
+        let report = |by: &Keys| {
+            EventBuilder::new(Kind::Reporting, "spam")
+                .tag(Tag::public_key(stranger.public_key()))
+                .finalize(by)
+        };
+        let useful = [
+            profile(&ann)?,
+            profile(&poster)?,
+            profile(&moderator)?,
+            EventBuilder::new(Kind::RelayList, "").finalize(&poster)?,
+            report(&ann)?,
+        ];
+        let useless = [
+            profile(&stranger)?,
+            report(&poster)?,
+            // What Agate stored before it only had a list and its halo.
+            EventBuilder::new(Kind::LongFormTextNote, "")
+                .tag(Tag::identifier("why"))
+                .finalize(&ann)?,
+        ];
+        for event in useful.iter().chain(&useless) {
+            db.save_event(event).await?;
+        }
+
+        let mut rules = rules(1);
+        rules.moderators.insert(moderator.public_key());
+        let listed = listing(&[&ann]);
+        let followers = Followers::from_lists(&[following(&ann, &[&poster])?]);
+        let lists = Lists::new(&listed, followers, &rules);
+        let cases = Cases::new(&db, &lists).await?;
+        assert_eq!(sweep(&db, &lists, &cases).await?, useless.len());
+        let left = db.query(Filter::new()).await?;
+        let left: BTreeSet<EventId> = left.iter().map(|event| event.id).collect();
+        assert_eq!(left, useful.iter().map(|event| event.id).collect());
+
+        drop(db);
+        std::fs::remove_dir_all(path)?;
+        Ok(())
+    }
 }

@@ -8,8 +8,7 @@ use nostr_sdk::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::files;
-use crate::list::List;
-use crate::site::Lists;
+use crate::lists::Lists;
 use crate::store;
 
 const FILE: &str = "directory.json";
@@ -19,7 +18,7 @@ const MAX_NAME_CHARS: usize = 100;
 /// finding out takes seconds and most of the memory of a small server.
 #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Directory {
-    /// The keys of the network and the people around the lists.
+    /// The people on the list and in its halo.
     people: BTreeMap<PublicKey, Person>,
     reporters: BTreeSet<PublicKey>,
 }
@@ -53,25 +52,25 @@ impl Person {
 
 impl Directory {
     pub async fn new(db: &NostrLmdb, lists: &Lists<'_>) -> Result<Self> {
-        let queue = lists.queue;
-        let counts = |by: &PublicKey| lists.network.hears(by) || queue.engagers.contains(by);
-        let followers = lists.followers.count(counts, 1);
-
         let mut people = BTreeMap::new();
-        let keys: Vec<PublicKey> = queue.members.union(&queue.around).copied().collect();
+        let keys: Vec<PublicKey> = lists
+            .listed
+            .keys
+            .iter()
+            .chain(lists.halo.keys())
+            .copied()
+            .collect();
         for keys in keys.chunks(store::PROFILES_AT_ONCE) {
             let profiles = store::profiles(db, keys).await?;
             people.extend(keys.iter().map(|key| {
                 let person = Person {
                     names: profiles.get(key).map(names).unwrap_or_default(),
-                    followers: followers.get(key).copied().unwrap_or_default(),
+                    followers: lists.followers(key).len(),
                 };
                 (*key, person)
             }));
         }
-
-        let reports = lists.indexes.iter().filter(|i| i.list == List::Reporters);
-        let reporters = reports.flat_map(|index| index.authors.keys());
+        let reporters = lists.listed.keys.iter().filter(|key| lists.reports(key));
         Ok(Self {
             people,
             reporters: reporters.copied().collect(),
@@ -96,8 +95,8 @@ impl Directory {
         std::fs::metadata(store.join(FILE)).ok()?.modified().ok()
     }
 
-    /// The store holds more than the relay serves: the profiles of authors that too few keys
-    /// engaged with, and the reports of keys taken off the reporters.
+    /// The store holds more than the relay serves: the profiles of the moderators, and the
+    /// reports that are ignored.
     pub fn vouches(&self, event: &Event) -> bool {
         match event.kind {
             Kind::Reporting => self.reporters.contains(&event.pubkey),
