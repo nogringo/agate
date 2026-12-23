@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -29,13 +29,24 @@ pub struct Follower {
     pub created_at: Timestamp,
 }
 
+/// Whether each key can exist. The check is slow, and many lists name the same keys.
+#[derive(Default)]
+struct Checked(HashMap<PublicKey, bool>);
+
+impl Checked {
+    fn exists(&mut self, key: &PublicKey) -> bool {
+        let check = || key.xonly().is_ok();
+        *self.0.entry(*key).or_insert_with(check)
+    }
+}
+
 impl FollowList {
-    fn of(list: &Event) -> Self {
+    fn of(list: &Event, checked: &mut Checked) -> Self {
         let followed: BTreeSet<PublicKey> = list.tags.public_keys().collect();
         // `public_keys` lets through any 32 bytes, mistyped keys included.
         let others = followed
             .into_iter()
-            .filter(|key| *key != list.pubkey && key.xonly().is_ok());
+            .filter(|key| *key != list.pubkey && checked.exists(key));
         Self {
             by: Follower {
                 key: list.pubkey,
@@ -51,6 +62,7 @@ impl Follows {
     pub fn open(folder: &Path) -> Result<Self> {
         std::fs::create_dir_all(folder)?;
         let mut lists = BTreeMap::new();
+        let mut checked = Checked::default();
         for file in std::fs::read_dir(folder)? {
             let path = file?.path();
             // A file that a crash cut short keeps the name it was written under.
@@ -60,7 +72,7 @@ impl Follows {
             {
                 let list = Event::from_json(std::fs::read(&path)?)
                     .with_context(|| format!("{} is damaged: delete it", path.display()))?;
-                lists.insert(list.pubkey, FollowList::of(&list));
+                lists.insert(list.pubkey, FollowList::of(&list, &mut checked));
             }
         }
         Ok(Self {
@@ -79,7 +91,7 @@ impl Follows {
         let known = lists.get(&list.pubkey);
         if known.is_none_or(|known| known.by.created_at < list.created_at) {
             files::replace(&self.path(&list.pubkey), list.as_json().as_bytes())?;
-            lists.insert(list.pubkey, FollowList::of(list));
+            lists.insert(list.pubkey, FollowList::of(list, &mut Checked::default()));
         }
         Ok(())
     }
@@ -119,8 +131,9 @@ impl Followers {
 
     #[cfg(test)]
     pub fn from_lists(lists: &[Event]) -> Self {
-        let lists: Vec<FollowList> = lists.iter().map(FollowList::of).collect();
-        Self::of_lists(lists.iter())
+        let mut checked = Checked::default();
+        let lists = lists.iter().map(|list| FollowList::of(list, &mut checked));
+        Self::of_lists(Vec::from_iter(lists).iter())
     }
 
     /// Only counts the followers that `counts` picks, and forgets the keys left without any.
@@ -152,11 +165,15 @@ mod tests {
     fn leaves_out_the_keys_that_cannot_exist() -> Result<()> {
         let real = Keys::generate().public_key();
         let mistyped = "f776bcc12271be79fc71b655f3cbfeb3a8a169f33ee1335fcc0c22829901da0a";
-        let followed = [real, PublicKey::from_hex(mistyped)?];
-        let list = EventBuilder::new(Kind::ContactList, "")
-            .tags(followed.map(Tag::public_key))
-            .finalize(&Keys::generate())?;
-        assert_eq!(FollowList::of(&list).followed, [real]);
+        let mistyped = PublicKey::from_hex(mistyped)?;
+        let list = || {
+            EventBuilder::new(Kind::ContactList, "")
+                .tags([real, mistyped].map(Tag::public_key))
+                .finalize(&Keys::generate())
+        };
+        let followers = Followers::from_lists(&[list()?, list()?]);
+        assert_eq!(followers.of(&real).len(), 2);
+        assert_eq!(followers.of(&mistyped).len(), 0);
         Ok(())
     }
 
