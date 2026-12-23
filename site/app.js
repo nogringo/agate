@@ -6,6 +6,7 @@ import { pebble, slice, svg } from "./slice.js";
 const HOME_TITLE = document.title;
 const VIEWER = "https://njump.me";
 const SOURCE = "https://github.com/nogringo/nostr-allowlist";
+const CODE = "https://github.com/nogringo/agate";
 const PAGE = 200;
 const ACTS_SHOWN = 3;
 const RESULTS_SHOWN = 100;
@@ -1070,7 +1071,7 @@ if (await load()) {
     ...byHand(keptOut, "Kept out of the halo by hand: "),
     ...byHand(followsIgnored, "On the list, but their follows count for no one: "),
     ...byHand(reportsIgnored, "On the list, but their reports are ignored: "),
-    h("p", {}, "Built on ", day(data.generated_at), " from ", h("a", { href: SOURCE, rel: "noopener" }, "nostr-allowlist"), " and events seen on Nostr relays."),
+    h("p", {}, "Built on ", day(data.generated_at), " from ", h("a", { href: SOURCE, rel: "noopener" }, "nostr-allowlist"), " and events seen on Nostr relays. The code is on ", h("a", { href: CODE, rel: "noopener" }, "GitHub"), "."),
   );
   render();
 } else {
