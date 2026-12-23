@@ -5,6 +5,8 @@ agate.example.com {
 	reverse_proxy @relay 127.0.0.1:7777
 
 	root * /var/lib/agate/site
+	# Web apps on other sites download the halo.
+	header /data/* Access-Control-Allow-Origin *
 	encode
 	file_server
 }
