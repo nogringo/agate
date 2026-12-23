@@ -32,7 +32,10 @@ pub struct Follower {
 impl FollowList {
     fn of(list: &Event) -> Self {
         let followed: BTreeSet<PublicKey> = list.tags.public_keys().collect();
-        let others = followed.into_iter().filter(|key| *key != list.pubkey);
+        // `public_keys` lets through any 32 bytes, mistyped keys included.
+        let others = followed
+            .into_iter()
+            .filter(|key| *key != list.pubkey && key.xonly().is_ok());
         Self {
             by: Follower {
                 key: list.pubkey,
@@ -144,6 +147,18 @@ impl Followers {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn leaves_out_the_keys_that_cannot_exist() -> Result<()> {
+        let real = Keys::generate().public_key();
+        let mistyped = "f776bcc12271be79fc71b655f3cbfeb3a8a169f33ee1335fcc0c22829901da0a";
+        let followed = [real, PublicKey::from_hex(mistyped)?];
+        let list = EventBuilder::new(Kind::ContactList, "")
+            .tags(followed.map(Tag::public_key))
+            .finalize(&Keys::generate())?;
+        assert_eq!(FollowList::of(&list).followed, [real]);
+        Ok(())
+    }
 
     #[test]
     fn keeps_the_newest_list_of_each_key() -> Result<()> {
