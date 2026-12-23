@@ -165,7 +165,7 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now agate.timer
 ```
 
-A sync that fails shows in `systemctl status agate` and in `journalctl -u agate`, and the page keeps the lists of the last one that worked. For the web server, put your domain in `deploy/Caddyfile` and give it to Caddy.
+A sync that fails shows in `systemctl status agate` and in `journalctl -u agate`, and the page keeps the lists of the last one that worked. For the web server, put your domain in `deploy/Caddyfile` and give it to Caddy. Put it in the `og:url` and `og:image` tags of `site/index.html` too: link previews need full addresses.
 
 The relay is the only part that keeps running. Once a first `sync` ended, start it: the Caddyfile serves it at the address of the website, `wss://` and your domain.
 

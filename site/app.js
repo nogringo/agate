@@ -3,6 +3,7 @@ import { STANCES, eventById, opinionOn, opinionsOf, publish } from "./opinions.j
 import { invite, sign, signOut, signedIn, useBunker, useExtension } from "./signer.js";
 import { pebble, slice, svg } from "./slice.js";
 
+const HOME_TITLE = document.title;
 const VIEWER = "https://njump.me";
 const SOURCE = "https://github.com/nogringo/nostr-allowlist";
 const PAGE = 200;
@@ -260,7 +261,7 @@ function haloBands() {
 }
 
 function homeView() {
-  document.title = "Agate";
+  document.title = HOME_TITLE;
   const bands = haloBands();
   const go = (hash) => () => (location.hash = hash);
   const stone = slice(
