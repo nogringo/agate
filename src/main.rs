@@ -10,6 +10,7 @@ mod lists;
 mod outbox;
 mod queue;
 mod relay;
+mod reporters;
 mod site;
 mod store;
 mod sweep;
@@ -31,6 +32,7 @@ use crate::exclusions::Exclusions;
 use crate::follows::Follows;
 use crate::journal::Journal;
 use crate::lists::{Lists, Rules};
+use crate::reporters::Reporters;
 
 const DEFAULT_RELAYS: [&str; 2] = ["wss://relay.primal.net", "wss://relay.ditto.pub"];
 
@@ -41,8 +43,9 @@ struct Cli {
     #[arg(long, global = true, default_value = "data/events")]
     db: PathBuf,
 
-    /// Keys kept out of the halo, one per line, or with `follows` after a key on the list to
-    /// stop its follows from counting, or `reports` to ignore its reports
+    /// Keys kept out of the halo, one per line. After a key on the list, `follows` stops its
+    /// follows from counting and `reports` ignores its reports. After any other key, `keep`
+    /// stops the reports from taking it out of the halo
     #[arg(long, global = true, default_value = "exclusions.txt")]
     exclusions: PathBuf,
 
@@ -141,7 +144,8 @@ async fn main() -> Result<()> {
         }
         Command::Halo { proofs } => {
             let listed = Allowlist::load(&copy)?;
-            let lists = Lists::new(&listed, follows()?.followers(), rules);
+            let reporters = Reporters::load(&db).await?;
+            let lists = Lists::new(&listed, follows()?.followers(), reporters, rules);
             let halo = match proofs {
                 true => serde_json::to_string(&proven(&lists))?,
                 false => serde_json::to_string(&lists.halo)?,
@@ -151,7 +155,8 @@ async fn main() -> Result<()> {
         }
         Command::Site { out } => {
             let listed = Allowlist::load(&copy)?;
-            let lists = Lists::new(&listed, follows()?.followers(), rules);
+            let reporters = Reporters::load(&db).await?;
+            let lists = Lists::new(&listed, follows()?.followers(), reporters, rules);
             let cases = Cases::new(&db, &lists).await?;
             site::write(&db, &lists, &cases, &out).await
         }

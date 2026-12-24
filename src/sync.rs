@@ -17,6 +17,7 @@ use crate::journal::{Journal, Step};
 use crate::lists::{Lists, Rules};
 use crate::outbox::{Plan, RelayLists};
 use crate::queue::{self, Batch};
+use crate::reporters::Reporters;
 use crate::site;
 use crate::sweep::sweep;
 
@@ -198,8 +199,10 @@ pub async fn run(
     // Keys that no relay answered about: they wait for the next sync.
     let mut unanswered = HashSet::new();
     let mut heard_opinions = false;
-    let lists = loop {
-        let lists = Lists::new(scope.listed, follows.followers(), scope.rules);
+    loop {
+        // The reports change nothing about whom to read, so they are counted at the end.
+        let (followers, reporters) = (follows.followers(), Reporters::default());
+        let lists = Lists::new(scope.listed, followers, reporters, scope.rules);
         journal.keep(|key| lists.knows(key))?;
 
         let now = Timestamp::now();
@@ -222,7 +225,7 @@ pub async fn run(
                 false => "every key was read recently",
             };
             eprintln!("{why}");
-            break lists;
+            break;
         };
 
         let answered = match step {
@@ -241,9 +244,11 @@ pub async fn run(
             eprintln!("no relay answered about {} {what}", keys.len());
             unanswered.extend(keys);
         }
-    };
+    }
     client.shutdown().await;
 
+    let (followers, reporters) = (follows.followers(), Reporters::load(db).await?);
+    let lists = Lists::new(scope.listed, followers, reporters, scope.rules);
     let cases = Cases::new(db, &lists).await?;
     sweep(db, &lists, &cases).await?;
     Directory::new(db, &lists).await?.save(scope.store)?;

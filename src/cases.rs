@@ -6,6 +6,7 @@ use nostr_sdk::prelude::*;
 use serde::Serialize;
 
 use crate::lists::Lists;
+use crate::reporters::reported;
 use crate::store::scan;
 
 /// The NIP-32 namespace of the opinions. `site/opinions.js` signs them.
@@ -86,13 +87,15 @@ impl Opinion {
             text: excerpt(&event.content),
             at: event.created_at,
         };
-        Some((opinion, named(event, "e", EventId::from_hex)))
+        Some((opinion, named(event)))
     }
 }
 
-fn named<T, E>(event: &Event, name: &str, parse: fn(&str) -> Result<T, E>) -> Vec<T> {
-    let tags = event.tags.iter().filter(|tag| tag.kind() == name);
-    tags.filter_map(|tag| parse(tag.content()?).ok()).collect()
+/// The events that `event` is about.
+fn named(event: &Event) -> Vec<EventId> {
+    let tags = event.tags.iter().filter(|tag| tag.kind() == "e");
+    tags.filter_map(|tag| EventId::from_hex(tag.content()?).ok())
+        .collect()
 }
 
 impl Cases {
@@ -103,17 +106,13 @@ impl Cases {
             if !lists.reports(&event.pubkey) {
                 return;
             }
-            let reported: BTreeSet<PublicKey> = named(&event, "p", PublicKey::from_hex)
-                .into_iter()
-                .filter(|key| *key != event.pubkey && lists.knows(key))
-                .collect();
-            for key in reported {
+            for key in reported(&event).into_iter().filter(|key| lists.knows(key)) {
                 let reason = (event.pubkey, reason(&event).map(str::to_lowercase));
                 let reports = filed.entry(key).or_default();
                 reports.entry(reason).or_default().push(Filed {
                     id: event.id,
                     text: excerpt(&event.content),
-                    note: named(&event, "e", EventId::from_hex).first().copied(),
+                    note: named(&event).first().copied(),
                     at: event.created_at,
                 });
             }
@@ -220,6 +219,7 @@ mod tests {
     use super::*;
     use crate::follows::Followers;
     use crate::lists::tests::{following, listing, rules};
+    use crate::reporters::Reporters;
     use crate::sweep::sweep;
 
     fn report(by: &Keys, on: &Keys, why: &str) -> Result<Event> {
@@ -284,7 +284,7 @@ mod tests {
         rules.moderators.insert(key(&moderator));
         let listed = listing(&[&seed, &creator]);
         let followers = Followers::from_lists(&[following(&creator, &[&poster])?]);
-        let lists = Lists::new(&listed, followers, &rules);
+        let lists = Lists::new(&listed, followers, Reporters::default(), &rules);
         let cases = Cases::new(&db, &lists).await?;
 
         let judged = [on_member.id, on_neighbour.id, on_neighbour_note.id];

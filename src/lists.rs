@@ -5,6 +5,10 @@ use nostr_sdk::prelude::*;
 use crate::allowlist::Allowlist;
 use crate::exclusions::Exclusions;
 use crate::follows::{Follower, Followers};
+use crate::reporters::Reporters;
+
+/// How many people on the list have to report a key to take it out of the halo.
+const MIN_REPORTERS: usize = 2;
 
 /// What is decided by hand on this side.
 pub struct Rules {
@@ -15,20 +19,30 @@ pub struct Rules {
     pub moderators: BTreeSet<PublicKey>,
 }
 
-/// Who Agate knows: the people on the list, and those in its halo.
+/// Who Agate knows: the people on the list, those in its halo, and those that the reports took
+/// out of it.
 pub struct Lists<'a> {
     pub listed: &'a Allowlist,
     /// How many people on the list follow each key of the halo.
     pub halo: BTreeMap<PublicKey, usize>,
+    /// The same for the keys that would be in the halo without the reports.
+    pub taken_out: BTreeMap<PublicKey, usize>,
     pub rules: &'a Rules,
     followers: Followers,
+    reporters: Reporters,
 }
 
 impl<'a> Lists<'a> {
-    pub fn new(listed: &'a Allowlist, mut followers: Followers, rules: &'a Rules) -> Self {
+    pub fn new(
+        listed: &'a Allowlist,
+        mut followers: Followers,
+        mut reporters: Reporters,
+        rules: &'a Rules,
+    ) -> Self {
         let exclusions = &rules.exclusions;
         followers.retain(|by| listed.keys.contains(by) && !exclusions.follows.contains(by));
-        let halo = followers
+        reporters.retain(|by| listed.keys.contains(by) && !exclusions.reports.contains(by));
+        let (taken_out, halo) = followers
             .iter()
             .map(|(key, by)| (*key, by.len()))
             .filter(|(key, count)| {
@@ -37,17 +51,23 @@ impl<'a> Lists<'a> {
                     || exclusions.keys.contains(key);
                 !out && *count >= rules.min_followers
             })
-            .collect();
+            .partition(|(key, _)| {
+                !exclusions.keep.contains(key) && reporters.of(key).len() >= MIN_REPORTERS
+            });
         Self {
             listed,
             halo,
+            taken_out,
             rules,
             followers,
+            reporters,
         }
     }
 
     pub fn knows(&self, key: &PublicKey) -> bool {
-        self.listed.keys.contains(key) || self.halo.contains_key(key)
+        self.listed.keys.contains(key)
+            || self.halo.contains_key(key)
+            || self.taken_out.contains_key(key)
     }
 
     /// Whether the reports of `key` are read.
@@ -58,6 +78,11 @@ impl<'a> Lists<'a> {
     /// The people on the list who follow `key` and who count.
     pub fn followers(&self, key: &PublicKey) -> impl ExactSizeIterator<Item = &Follower> {
         self.followers.of(key)
+    }
+
+    /// The people on the list who reported `key` and whose reports are read.
+    pub fn reporters(&self, key: &PublicKey) -> impl ExactSizeIterator<Item = &PublicKey> {
+        self.reporters.of(key)
     }
 
     /// Every key that someone on the list follows.
@@ -83,6 +108,12 @@ pub mod tests {
         let tags = followed.iter().map(|key| Tag::public_key(key.public_key()));
         let list = EventBuilder::new(Kind::ContactList, "").tags(tags);
         Ok(list.finalize(key)?)
+    }
+
+    pub fn reporting(key: &Keys, reported: &Keys) -> Result<Event> {
+        let report = EventBuilder::new(Kind::Reporting, "");
+        let report = report.tag(Tag::public_key(reported.public_key()));
+        Ok(report.finalize(key)?)
     }
 
     pub fn listing(listed: &[&Keys]) -> Allowlist {
@@ -135,7 +166,7 @@ pub mod tests {
 
         let mut rules = rules(2);
         rules.exclusions.keys.insert(key(&spammer));
-        let lists = Lists::new(&listed, followers(), &rules);
+        let lists = Lists::new(&listed, followers(), Reporters::default(), &rules);
         assert_eq!(lists.halo, [(key(&poster), 2), (key(&stranger), 2)].into());
         assert!(lists.knows(&key(&bob)) && lists.knows(&key(&poster)));
         assert!(!lists.knows(&key(&compromised)) && !lists.knows(&key(&outsider)));
@@ -146,11 +177,61 @@ pub mod tests {
         // Friend follows back everyone.
         rules.exclusions.follows.insert(key(&friend));
         rules.exclusions.reports.insert(key(&bob));
-        let lists = Lists::new(&listed, followers(), &rules);
+        let lists = Lists::new(&listed, followers(), Reporters::default(), &rules);
         assert_eq!(lists.halo, [(key(&poster), 2)].into());
         assert!(lists.knows(&key(&friend)));
         assert!(lists.reports(&key(&friend)) && !lists.reports(&key(&bob)));
         assert!(!lists.reports(&key(&poster)));
+        Ok(())
+    }
+
+    #[test]
+    fn takes_out_of_the_halo_who_two_people_on_the_list_reported() -> Result<()> {
+        let [ann, bob, carl, once, twice, bot, outsider] =
+            std::array::from_fn(|_| Keys::generate());
+        let key = |keys: &Keys| keys.public_key();
+        let followed = [&carl, &once, &twice, &bot];
+        let follows = [following(&ann, &followed)?, following(&bob, &followed)?];
+        let reports = [
+            // The same person reporting twice, and someone who is not on the list.
+            reporting(&ann, &once)?,
+            reporting(&ann, &once)?,
+            reporting(&outsider, &once)?,
+            reporting(&ann, &twice)?,
+            reporting(&carl, &twice)?,
+            reporting(&ann, &bot)?,
+            reporting(&bob, &bot)?,
+            // Carl was read: reports do not take him off the list.
+            reporting(&ann, &carl)?,
+            reporting(&bob, &carl)?,
+        ];
+        let listed = listing(&[&ann, &bob, &carl]);
+        let [alone, mut by_hand, mut excluded] = std::array::from_fn(|_| rules(2));
+        let lists = |rules| {
+            let followers = Followers::from_lists(&follows);
+            Lists::new(&listed, followers, Reporters::from_reports(&reports), rules)
+        };
+
+        let reported = lists(&alone);
+        assert_eq!(reported.halo, [(key(&once), 2)].into());
+        assert_eq!(
+            reported.taken_out,
+            [(key(&twice), 2), (key(&bot), 2)].into()
+        );
+        // Their reports still have to be judged.
+        assert!(reported.knows(&key(&twice)) && reported.knows(&key(&carl)));
+        assert_eq!(reported.reporters(&key(&twice)).len(), 2);
+
+        by_hand.exclusions.keep.insert(key(&bot));
+        by_hand.exclusions.reports.insert(key(&carl));
+        let by_hand = lists(&by_hand);
+        assert!(by_hand.taken_out.is_empty());
+        assert_eq!(by_hand.halo.len(), 3);
+
+        // `keep` answers the reports, not an exclusion.
+        excluded.exclusions.keep.insert(key(&bot));
+        excluded.exclusions.keys.insert(key(&bot));
+        assert!(!lists(&excluded).knows(&key(&bot)));
         Ok(())
     }
 }

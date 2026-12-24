@@ -91,12 +91,15 @@ struct Followed {
 /// What the page of a key shows when someone on the list follows it.
 #[derive(Default, Serialize)]
 struct Neighbour {
-    /// Only for the halo: nothing is read about the others.
+    /// Only for the halo and those taken out of it: nothing is read about the others.
     #[serde(skip_serializing_if = "Option::is_none")]
     person: Option<Person>,
     /// The first characters of the keys on the list that follow it. A position in the list
     /// would be shorter, but this file and the list can be of two syncs.
     by: Vec<String>,
+    /// The same for those who reported it, when that took it out of the halo.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    taken_out_by: Vec<String>,
 }
 
 /// The reports that anyone can give an opinion on.
@@ -113,8 +116,11 @@ struct Moderation<'a> {
 #[derive(Serialize)]
 struct Case<'a> {
     key: usize,
-    /// Whether the person reported is on the list, or only in its halo.
+    /// Whether the person reported is on the list.
     listed: bool,
+    /// Whether the reports took them out of the halo.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    taken_out: bool,
     reports: Vec<Filed<'a>>,
 }
 
@@ -157,20 +163,22 @@ struct Voice<'a> {
 pub async fn write(db: &NostrLmdb, lists: &Lists<'_>, cases: &Cases, out: &Path) -> Result<()> {
     std::fs::create_dir_all(out)?;
     let listed = profiles(db, lists.listed.keys.iter().copied()).await?;
-    let halo = profiles(db, lists.halo.keys().copied()).await?;
+    let around = lists.halo.keys().chain(lists.taken_out.keys());
+    let around = profiles(db, around.copied()).await?;
 
     let data = data(lists, listed)?;
     files::replace(&out.join("list.json"), &serde_json::to_vec(&data)?)?;
     let moderation = moderation(db, lists, cases).await?;
     put(&out.join("moderation.json"), &moderation)?;
-    write_halo(lists, &halo, out)?;
-    neighbours(lists, halo, &out.join("keys"))?;
+    write_halo(lists, &around, out)?;
+    neighbours(lists, around, &out.join("keys"))?;
 
     eprintln!(
-        "{}: {} people on the list, {} in its halo, {} reports on {} people",
+        "{}: {} people on the list, {} in its halo, {} taken out of it, {} reports on {} people",
         out.display(),
         lists.listed.keys.len(),
         lists.halo.len(),
+        lists.taken_out.len(),
         cases.events().len(),
         cases.people.len(),
     );
@@ -265,18 +273,20 @@ fn write_halo(lists: &Lists, people: &BTreeMap<PublicKey, Person>, out: &Path) -
     put(&out.join("names.json"), &names)
 }
 
-/// Writes who follows each key, in one file per first byte of a key.
+/// Writes who follows each key, and whose reports took it out of the halo, in one file per
+/// first byte of a key.
 fn neighbours(lists: &Lists, mut people: BTreeMap<PublicKey, Person>, folder: &Path) -> Result<()> {
     std::fs::create_dir_all(folder)?;
     let mut shards: Vec<BTreeMap<PublicKey, Neighbour>> = Vec::new();
     shards.resize_with(256, BTreeMap::new);
+    let start = |key: &PublicKey| key.to_hex()[..KEY_START].to_owned();
     for key in lists.followed() {
-        let by = lists.followers(key);
+        let taken_out = lists.taken_out.contains_key(key);
+        let reporters = taken_out.then(|| lists.reporters(key));
         let neighbour = Neighbour {
             person: people.remove(key),
-            by: by
-                .map(|by| by.key.to_hex()[..KEY_START].to_owned())
-                .collect(),
+            by: lists.followers(key).map(|by| start(&by.key)).collect(),
+            taken_out_by: reporters.into_iter().flatten().map(start).collect(),
         };
         shards[usize::from(key.as_bytes()[0])].insert(*key, neighbour);
     }
@@ -343,6 +353,7 @@ async fn moderation<'a>(
     let cases = cases.people.iter().map(|(key, reports)| Case {
         key: positions[key],
         listed: lists.listed.keys.contains(key),
+        taken_out: lists.taken_out.contains_key(key),
         reports: reports.iter().map(filed).collect(),
     });
     let cases = cases.collect();
@@ -396,15 +407,24 @@ mod tests {
     use super::*;
     use crate::cases::NAMESPACE;
     use crate::follows::Followers;
-    use crate::lists::tests::{following, listing, rules};
+    use crate::lists::tests::{following, listing, reporting, rules};
+    use crate::reporters::Reporters;
 
     #[tokio::test]
     async fn shows_why_a_key_is_on_the_list_and_who_follows_the_others() -> Result<()> {
         let path =
             std::env::temp_dir().join(format!("agate-test-{}", Keys::generate().public_key()));
         let db = NostrLmdb::open(&path.join("events")).await?;
-        let [ann, bob, poster, spammer, newcomer, moderator, stranger] =
-            std::array::from_fn(|_| Keys::generate());
+        let [
+            ann,
+            bob,
+            poster,
+            spammer,
+            newcomer,
+            reported,
+            moderator,
+            stranger,
+        ] = std::array::from_fn(|_| Keys::generate());
         let key = |keys: &Keys| keys.public_key();
 
         let profile = json!({
@@ -420,9 +440,13 @@ mod tests {
                 .tag(Tag::event(report.id))
                 .finalize(by)
         };
+        let known_as = EventBuilder::new(Kind::Metadata, r#"{"name":"Reported"}"#);
         for event in [
             &profile,
+            &known_as.finalize(&reported)?,
             &report,
+            &reporting(&ann, &reported)?,
+            &reporting(&bob, &reported)?,
             &opinion(&bob, "unjustified")?,
             &opinion(&moderator, "justified")?,
             &opinion(&stranger, "justified")?,
@@ -431,8 +455,8 @@ mod tests {
         }
 
         let followed = [
-            following(&ann, &[&poster, &spammer, &newcomer])?,
-            following(&bob, &[&poster, &spammer, &ann])?,
+            following(&ann, &[&poster, &spammer, &newcomer, &reported])?,
+            following(&bob, &[&poster, &spammer, &ann, &reported])?,
         ];
         let mut rules = rules(2);
         rules.moderators.insert(key(&moderator));
@@ -444,7 +468,8 @@ mod tests {
         };
         listed.reviews.insert(key(&ann), note("reviewed"));
         listed.removed.insert(key(&spammer), note("spam"));
-        let lists = Lists::new(&listed, Followers::from_lists(&followed), &rules);
+        let followers = Followers::from_lists(&followed);
+        let lists = Lists::new(&listed, followers, Reporters::load(&db).await?, &rules);
         let cases = Cases::new(&db, &lists).await?;
 
         let out = path.join("site");
@@ -489,10 +514,22 @@ mod tests {
         assert_eq!(near(&newcomer)?, json!({ "by": starts[..1] }));
         assert_eq!(near(&spammer)?["by"].as_array().unwrap().len(), 2);
         assert!(near(&stranger)?.is_null());
+        assert!(near(&poster)?.get("taken_out_by").is_none());
+        let taken_out = near(&reported)?;
+        assert_eq!(taken_out["person"]["name"], "Reported");
+        assert_eq!(taken_out["taken_out_by"].as_array().unwrap().len(), 2);
 
         let moderation = read("moderation")?;
-        let case = &moderation["cases"][0];
+        let case = |of: &Keys| {
+            let person = |case: &Value| &moderation["keys"][case["key"].as_u64().unwrap() as usize];
+            let mut cases = moderation["cases"].as_array().unwrap().iter();
+            let hex = key(of).to_hex();
+            cases.find(|case| person(case)["pubkey"] == *hex).unwrap()
+        };
+        assert_eq!(case(&reported)["taken_out"], true);
+        let case = case(&poster);
         assert_eq!(case["listed"], false);
+        assert!(case.get("taken_out").is_none());
         let filed = &case["reports"][0];
         assert_eq!(filed["reason"], "spam");
         assert_eq!(filed["opinions"].as_array().unwrap().len(), 2);

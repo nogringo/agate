@@ -8,8 +8,8 @@ use crate::store::scan;
 
 const IDS_PER_REQUEST: usize = 500;
 
-/// Deletes what is of no use any more. What stays is who the people on the list and in the
-/// halo are, the reports of the list, and the opinions on them.
+/// Deletes what is of no use any more. What stays is who the people that Agate knows are, the
+/// reports of the list, and the opinions on them.
 pub async fn sweep(db: &NostrLmdb, lists: &Lists<'_>, cases: &Cases) -> Result<usize> {
     let opinions = cases.proofs();
     let mut useless = Vec::new();
@@ -41,6 +41,7 @@ mod tests {
     use super::*;
     use crate::follows::Followers;
     use crate::lists::tests::{following, listing, rules};
+    use crate::reporters::Reporters;
 
     #[tokio::test]
     async fn only_keeps_what_the_lists_need() -> Result<()> {
@@ -77,7 +78,7 @@ mod tests {
         rules.moderators.insert(moderator.public_key());
         let listed = listing(&[&ann]);
         let followers = Followers::from_lists(&[following(&ann, &[&poster])?]);
-        let lists = Lists::new(&listed, followers, &rules);
+        let lists = Lists::new(&listed, followers, Reporters::default(), &rules);
         let cases = Cases::new(&db, &lists).await?;
         assert_eq!(sweep(&db, &lists, &cases).await?, useless.len());
         let left = db.query(Filter::new()).await?;

@@ -276,6 +276,7 @@ mod tests {
     use crate::follows::Followers;
     use crate::lists::Lists;
     use crate::lists::tests::{following, listing, rules};
+    use crate::reporters::Reporters;
 
     fn ids(answers: &[RelayMessage]) -> Vec<EventId> {
         let events = answers.iter().filter_map(|answer| match answer {
@@ -326,7 +327,7 @@ mod tests {
         rules.exclusions.reports.insert(avenger.public_key());
         let listed = listing(&[&seed, &creator, &avenger]);
         let followers = Followers::from_lists(&[following(&creator, &[&poster])?]);
-        let lists = Lists::new(&listed, followers, &rules);
+        let lists = Lists::new(&listed, followers, Reporters::default(), &rules);
         let directory = Directory::new(&db, &lists).await?;
         directory.save(&path)?;
         assert_eq!(Directory::load(&path)?, directory);

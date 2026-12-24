@@ -53,6 +53,7 @@ const removed = new Map();
 const keptOut = new Set();
 const followsIgnored = new Set();
 const reportsIgnored = new Set();
+const keptIn = new Set();
 const numbers = new Intl.NumberFormat("en");
 const dates = new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "short", year: "numeric" });
 const times = new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
@@ -148,19 +149,21 @@ async function load() {
   for (const key of data.exclusions.keys) keptOut.add(key);
   for (const key of data.exclusions.follows) followsIgnored.add(key);
   for (const key of data.exclusions.reports) reportsIgnored.add(key);
+  for (const key of data.exclusions.keep) keptIn.add(key);
   haloSize = Object.values(data.halo).reduce((a, b) => a + b, 0);
   return true;
 }
 
-// Where a key stands, and who on the list follows it.
+// Where a key stands, who on the list follows it, and whose reports took it out of the halo.
 function neighbour(pubkey, ready = again) {
   const shard = need(`keys/${pubkey.slice(0, 2)}`, (shard) => shard, ready);
   const raw = shard?.[pubkey];
   if (raw?.person) person(raw.person);
   return {
     state: shard ? "ready" : shard === null ? "missing" : "loading",
-    inHalo: Boolean(raw?.person),
+    inHalo: Boolean(raw?.person) && !raw.taken_out_by,
     followers: (raw?.by ?? []).map((start) => listed.get(start)).filter(Boolean),
+    reporters: (raw?.taken_out_by ?? []).map((start) => listed.get(start)).filter(Boolean),
   };
 }
 
@@ -337,7 +340,7 @@ function haloView() {
     { class: "intro" },
     h("h1", {}, "The halo"),
     h("p", { class: "lede" }, `${count(haloSize, "key", "keys")} that at least ${fmt(data.min_followers)} people on the list follow. No one read them: an app that wants to be sure of more can ask for more followers.`),
-    h("p", { class: "lede" }, "The halo brings no one in, and has no halo itself."),
+    h("p", { class: "lede" }, "A key that two people on the list reported is taken out. The halo brings no one in, and has no halo itself."),
   );
   if (!haloSize) return [intro, h("p", { class: "notice" }, "No one is in the halo yet.")];
 
@@ -413,27 +416,43 @@ function reviewOf(who) {
   );
 }
 
+// The most followed people, and a button for the others.
+function firstOf(people, line) {
+  const sorted = [...people].sort(SORTS.most.by);
+  const shown = h("ul", { class: "engagers" }, sorted.slice(0, VOUCHERS_SHOWN).map(line));
+  if (sorted.length <= VOUCHERS_SHOWN) return shown;
+  const rest = h("button", { class: "more", type: "button" }, `Show ${fmt(sorted.length - VOUCHERS_SHOWN)} more`);
+  rest.addEventListener("click", () => {
+    shown.append(...sorted.slice(VOUCHERS_SHOWN).map(line));
+    rest.remove();
+  });
+  return [shown, rest];
+}
+
 function followersOf(near) {
   const { followers } = near;
   if (!followers.length) return null;
   const line = (by) =>
     h("li", { class: "follower" }, h("a", { class: "by", href: `#/key/${by.npub}` }, avatar(by), identity(by)), by.follows && proofLink(by.follows.id, by.follows.at));
-  const sorted = [...followers].sort(SORTS.most.by);
-  const shown = h("ul", { class: "engagers" }, sorted.slice(0, VOUCHERS_SHOWN).map(line));
-  const rest = sorted.length > VOUCHERS_SHOWN && h("button", { class: "more", type: "button" }, `Show ${fmt(sorted.length - VOUCHERS_SHOWN)} more`);
-  if (rest) {
-    rest.addEventListener("click", () => {
-      shown.append(...sorted.slice(VOUCHERS_SHOWN).map(line));
-      rest.remove();
-    });
-  }
   return h(
     "section",
     { class: "given" },
     h("h2", {}, "Who on the list follows them"),
     h("p", { class: "caption" }, "The date is that of the whole follow list, the last time it changed."),
-    shown,
-    rest,
+    firstOf(followers, line),
+  );
+}
+
+function reportersOf(who, { reporters }) {
+  if (!reporters.length) return null;
+  const line = (by) => h("li", { class: "follower" }, h("a", { class: "by", href: `#/key/${by.npub}` }, avatar(by), identity(by)));
+  return h(
+    "section",
+    { class: "given" },
+    h("h2", {}, "Who on the list reported them"),
+    h("p", { class: "caption" }, "Two people are enough to take a key out of the halo, whatever their reasons."),
+    firstOf(reporters, line),
+    h("p", { class: "links" }, h("a", { href: `#/moderation/${who.npub}` }, "Read the reports, and say whether they are justified")),
   );
 }
 
@@ -452,8 +471,9 @@ function verdict(who, near) {
   if (keptOut.has(pubkey)) return "Kept out of the halo by hand, however many people follow it.";
   if (near.state === "loading") return "Looking for who follows this key...";
   if (near.state === "missing") return "Not on the list. Who follows this key could not be read, so it may be in the halo.";
-  if (near.inHalo) return `In the halo: ${followed(near.followers.length)}. No one read it.`;
   const n = near.followers.length;
+  if (near.inHalo) return `In the halo: ${followed(n)}. No one read it.${keptIn.has(pubkey) ? " The reports do not take it out: that was decided by hand." : ""}`;
+  if (near.reporters.length) return `Taken out of the halo: ${count(near.reporters.length, "person", "people")} on the list reported this key, and ${fmt(n)} follow it. No one read it.`;
   return `Unknown. ${n ? followed(n) : "No one on the list follows this key"}, and the halo asks for ${fmt(data.min_followers)}. Unknown is not a no.`;
 }
 
@@ -491,6 +511,7 @@ function keyView(npub) {
       ),
     ),
     onList(who.pubkey) && reviewOf(who),
+    !out && reportersOf(who, near),
     !out && followersOf(near),
   ];
 }
@@ -534,7 +555,7 @@ function shapeCases({ moderators = [], keys, cases }) {
     });
     return {
       person: who[made.key],
-      listed: made.listed,
+      where: made.listed ? "list" : made.taken_out ? "out" : "halo",
       reports,
       latest: Math.max(...reports.map(({ events }) => events.at(-1).at)),
       // A moderator can answer everything: the others still have to be asked.
@@ -644,15 +665,15 @@ function moderationView() {
     h(
       "p",
       { class: "lede" },
-      `People on the list signed ${count(reports.length, "report", "reports")} on ${count(cases.length, "person", "people")} on the list or in its halo. Anyone can say whether a report is justified.`,
+      `People on the list signed ${count(reports.length, "report", "reports")} on ${count(cases.length, "person", "people")} on the list or around it. Two reports by different people take a key out of the halo, but no one off the list.`,
     ),
-    h("p", { class: "lede" }, "Your answer is a public event that you sign. It takes no one out."),
+    h("p", { class: "lede" }, "Anyone can say whether a report is justified. Your answer is a public event that you sign. It changes nothing by itself, but it helps to decide by hand who to put back."),
   );
   if (!cases.length) return [intro, h("p", { class: "notice" }, "There is no report to look at.")];
 
   const all = queued(cases);
   const shown = () =>
-    all.filter((made) => (!desk.reason || made.reports.some((report) => reasonOf(report) === desk.reason)) && (!desk.where || made.listed === (desk.where === "list")));
+    all.filter((made) => (!desk.reason || made.reports.some((report) => reasonOf(report) === desk.reason)) && (!desk.where || made.where === desk.where));
   const { rows, status, more, draw } = paged(desk, all, shown, caseRow);
   const reasons = Object.keys(REASONS).filter((reason) => reports.some((report) => reasonOf(report) === reason));
   draw();
@@ -666,7 +687,7 @@ function moderationView() {
         "div",
         { class: "picks" },
         h("label", {}, "Reported for ", picker(desk, "reason", [["", "any reason"], ...reasons.map((reason) => [reason, REASONS[reason][0].toLowerCase()])], draw)),
-        h("label", {}, "Who ", picker(desk, "where", [["", "anyone"], ["list", "on the list"], ["halo", "in the halo"]], draw)),
+        h("label", {}, "Who ", picker(desk, "where", [["", "anyone"], ["list", "on the list"], ["halo", "in the halo"], ["out", "taken out of the halo"]], draw)),
       ),
     ),
     status,
@@ -1071,6 +1092,7 @@ if (await load()) {
     ...byHand(keptOut, "Kept out of the halo by hand: "),
     ...byHand(followsIgnored, "On the list, but their follows count for no one: "),
     ...byHand(reportsIgnored, "On the list, but their reports are ignored: "),
+    ...byHand(keptIn, "Kept in the halo by hand, whatever the reports: "),
     h("p", {}, "Built on ", day(data.generated_at), " from ", h("a", { href: SOURCE, rel: "noopener" }, "nostr-allowlist"), " and events seen on Nostr relays. The code is on ", h("a", { href: CODE, rel: "noopener" }, "GitHub"), "."),
   );
   render();

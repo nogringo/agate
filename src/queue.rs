@@ -14,12 +14,12 @@ const HALO_AT_ONCE: usize = 1_000;
 #[derive(Debug, PartialEq)]
 pub struct Batch {
     pub keys: Vec<PublicKey>,
-    /// `Visit` for keys on the list, `Introduction` for keys of the halo.
+    /// `Visit` for keys on the list, `Introduction` for the others.
     pub step: Step,
 }
 
 /// The keys to read next, without those in `skip`: those on the list every day, then those
-/// of the halo every month.
+/// of the halo every month, with those that the reports took out of it.
 pub fn next(
     lists: &Lists,
     journal: &Journal,
@@ -39,9 +39,12 @@ pub fn next(
     listed.sort_by_key(|key| journal.last(key, Step::Visit));
     take(listed, LISTED_AT_ONCE, Step::Visit).or_else(|| {
         let step = Step::Introduction;
-        let halo = lists.halo.keys().filter(due(step, MONTH));
-        let mut halo: Vec<&PublicKey> = halo.collect();
-        halo.sort_by_key(|key| (journal.last(key, step).is_some(), Reverse(lists.halo[*key])));
+        let halo = lists.halo.keys().chain(lists.taken_out.keys());
+        let mut halo: Vec<&PublicKey> = halo.filter(due(step, MONTH)).collect();
+        halo.sort_by_key(|key| {
+            let followers = lists.followers(key).len();
+            (journal.last(key, step).is_some(), Reverse(followers))
+        });
         take(halo, HALO_AT_ONCE, step)
     })
 }
@@ -52,7 +55,8 @@ mod tests {
 
     use super::*;
     use crate::follows::Followers;
-    use crate::lists::tests::{following, listing, rules};
+    use crate::lists::tests::{following, listing, reporting, rules};
+    use crate::reporters::Reporters;
 
     #[test]
     fn takes_the_list_first_then_the_most_followed_of_the_halo() -> Result<()> {
@@ -62,8 +66,16 @@ mod tests {
             following(&ann, &[&carl, &dora])?,
             following(&bob, &[&dora])?,
         ];
+        // Whoever judges the reports on Dora needs to know who she is.
+        let reports = [reporting(&ann, &dora)?, reporting(&bob, &dora)?];
         let (listed, rules) = (listing(&[&ann, &bob]), rules(1));
-        let lists = Lists::new(&listed, Followers::from_lists(&follows), &rules);
+        let lists = Lists::new(
+            &listed,
+            Followers::from_lists(&follows),
+            Reporters::from_reports(&reports),
+            &rules,
+        );
+        assert!(lists.taken_out.contains_key(&key(&dora)));
 
         let path = std::env::temp_dir().join(format!("agate-test-{}.jsonl", key(&ann)));
         let mut journal = Journal::load(&path)?;

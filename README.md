@@ -12,7 +12,7 @@ Follows cannot see someone who just arrived and behaves well. Reading what they 
 
 **The list** holds the keys of [nostr-allowlist](https://github.com/nogringo/nostr-allowlist). They were read one by one, and each is there with a reason and the address of an event that shows it. What gets a key on the list or off it is decided and written down in that repository, not here.
 
-**The halo** holds the keys that at least two people on the list follow, and that are not on it themselves. No one read them. Being in the halo is a piece of information, and each app decides what it is worth: every key comes with the number of people on the list who follow it, for the apps that want to ask for more.
+**The halo** holds the keys that at least two people on the list follow, and that are not on it themselves. A key that two people on the list reported is taken out. No one read them. Being in the halo is a piece of information, and each app decides what it is worth: every key comes with the number of people on the list who follow it, for the apps that want to ask for more.
 
 The halo brings no one in and has no halo itself: a few steps would take in all of Nostr.
 
@@ -36,7 +36,7 @@ Agate does not replace a follow-based web of trust: keep yours for the home feed
 
 ## Proofs
 
-No one has to take Agate's word for it. A key on the list comes with its reason and the event that shows it. A key in the halo comes with the follow lists (`kind:3`) that name it, signed by people on the list. With the list and a few requests to relays, anyone can build the halo again and compare.
+No one has to take Agate's word for it. A key on the list comes with its reason and the event that shows it. A key in the halo comes with the follow lists (`kind:3`) that name it, signed by people on the list, and a key taken out of it with the reports (`kind:1984`). With the list, the exclusions and a few requests to relays, anyone can build the halo again and compare.
 
 ## Exclusions
 
@@ -48,17 +48,22 @@ The other exclusions are in `exclusions.txt`, published with the halo, and each 
 npub1... # spam, kept out of the halo
 npub1... follows # on the list, but follows back everyone who follows them
 npub1... reports # on the list, but reports people who did nothing wrong
+npub1... keep # stays in the halo, the reports on it are wrong
 ```
 
-A key alone stays out of the halo. A key followed by the word `follows` keeps its place on the list, but its follows count for no one. A key followed by the word `reports` keeps its place too, and its reports are ignored. To do both, write the key on two lines. Without the file, only the removed keys are excluded.
+A key alone stays out of the halo. A key followed by the word `follows` keeps its place on the list, but its follows count for no one. A key followed by the word `reports` keeps its place too, and its reports are ignored. To do both, write the key on two lines. A key followed by the word `keep` stays in the halo whatever the reports, as long as two people on the list follow it. Without the file, only the removed keys are excluded.
 
 To take a key off the list itself, open an issue on nostr-allowlist.
 
 ## Reports
 
-Anyone can send a hundred reports, so Agate only reads those (`kind:1984`) signed by people on the list. The Moderation page of the website shows the ones about people on the list or in the halo. A report takes no one out: it is a reason to read the key again, or to read for the first time a key of the halo.
+Anyone can send a hundred reports, so Agate only reads those (`kind:1984`) signed by people on the list. Two people on the list who follow a key put it in the halo, and two who report it take it out, whatever their reasons and however many people follow it. Several reports by the same person count as one, and a report that its author deleted no longer counts.
 
-A report can be wrong, so anyone can say there whether it is justified. An opinion takes no one out either: that stays a decision made by hand, and the opinions are there to help it.
+Reports take no one off the list: people there were read, and a report is a reason to read them again. So someone taken out of the halo by mistake has two ways back: being read and put on the list, or a `keep` in the exclusions.
+
+The Moderation page of the website shows the reports about people on the list, in the halo, or taken out of it.
+
+A report can be wrong, so anyone can say there whether it is justified. An opinion puts no one in or out by itself: that stays a decision made by hand, and the opinions are there to help it.
 
 An opinion is a label (NIP-32, `kind:1985`), so any client can sign one:
 
@@ -84,8 +89,9 @@ Agate can also have moderators: keys chosen by hand, whose opinions are shown wi
 
 - **A stranger waits.** Someone who is not on the list and whom fewer than two people on it follow stays unknown until somebody reads them.
 - **Following is not vouching.** People follow to keep an eye on someone, or to follow back. Two people on the list who follow back everyone are enough to put any key in the halo, and `follows` in the exclusions is the way to stop it.
+- **Reporting can be wrong.** Two people on the list are enough to take any key out of the halo, a well-known one too. `keep` and `reports` in the exclusions are the ways to correct it.
 - **Some people on the list publish no follow list.** They bring no one into the halo. On 2026-12-20, no follow list was found for 184 of the 631 keys.
-- **Follow lists get old.** A key that went bad stays in the halo until it is unfollowed or excluded.
+- **Follow lists get old.** A key that went bad stays in the halo until it is unfollowed, reported or excluded.
 
 ## Running it
 
@@ -98,7 +104,7 @@ cargo run --release -- site
 `sync` downloads the list, then reads from relays what it needs to build the halo. It takes the keys in this order:
 
 1. The people on the list, every day: their follow list (`kind:3`), their profile (`kind:0`), their relays (`kind:10002`), their reports (`kind:1984`), and the deletions (`kind:5`) of the reports they took back.
-2. The people in the halo, every month, the most followed first: their profile and their relays.
+2. The people in the halo and those that the reports took out of it, every month, the most followed first: their profile and their relays.
 
 It also asks for the opinions on the reports, those of the people on the list and of the moderators on their own, so a flood cannot hide them.
 
@@ -108,7 +114,7 @@ The list is read from nostr-allowlist. `sync --allowlist` reads it from another 
 
 `sync` asks a few relays about every key, `--relay` to choose them. For the people on the list it then follows the outbox model (NIP-65): it asks their write relays too, until three of them answered. `--no-outbox` keeps to the first relays. A relay that refuses a request, goes silent or drops the connection is named in the output, and a `--relay` relay is left alone after three failed requests. A key that none of them answered about waits for the next `sync`.
 
-The store only holds what the lists need: who the people on the list and in the halo are, the reports, and the opinions on them, the first 100 of the keys outside the list for each report. The rest is deleted at the end of each `sync`. The follow lists and `journal.jsonl`, which says when each key was last read, are next to it. To read everything again, delete the folder of the store.
+The store only holds what the lists need: who the people on the list, in the halo and taken out of it are, the reports, and the opinions on them, the first 100 of the keys outside the list for each report. The rest is deleted at the end of each `sync`. The follow lists and `journal.jsonl`, which says when each key was last read, are next to it. To read everything again, delete the folder of the store.
 
 `halo` prints the halo as JSON, each key with its number of followers on the list. `halo --proofs` prints who these followers are instead, with the id of each follow list. `--min-followers` sets how many people on the list have to follow a key, 2 unless you say otherwise. Give the same number to every command.
 
@@ -120,6 +126,7 @@ The store only holds what the lists need: who the people on the list and in the 
 
 - on the list: the reason, and a link to the event that shows it
 - in the halo: who follows it
+- taken out of the halo: who reported it, who follows it, and how to ask for a review
 - in neither: unknown, with the number of people on the list who follow it, and how to ask for a review
 
 The Moderation page asks whether each report is justified. Those that fewest people on the list answered come first, and how many reports someone got does not count. The answers of others show once you gave yours, so that no one copies the first one, but they are public events and `moderation.json` holds them. A note that a report is about only shows when you ask for it, without its pictures, and the picture of the person reported is not loaded there either. To answer, sign in with a browser extension (NIP-07) or a remote signer (NIP-46): the page never sees your key.
