@@ -20,9 +20,9 @@ A key that is in neither is unknown, and unknown is not a no.
 
 ### Why two followers
 
-On 2026-12-20, the list had 631 keys and its halo about 12,700. Asking for ten followers instead of two left 2,800 keys, and the share of them with a report found justified did not go down. A higher bar mostly loses the people who are less known.
+On 2026-12-24, the list had 18,949 keys and its halo about 64,700. Asking for ten followers instead of two would leave 18,300 keys, and nothing shows that they are cleaner: the reports had taken out 3.0% of the keys with ten followers or more, against 1.6% of those with two or more. A higher bar mostly loses the people who are less known.
 
-That day, 230 keys of the list were followed by no one else on it. They are the people that a list made from follows alone would miss.
+That day, 217 keys of the list were followed by no one else on it. They are the people that a list made from follows alone would miss.
 
 ## Using them
 
@@ -30,7 +30,7 @@ That day, 230 keys of the list were followed by no one else on it. They are the 
 - The halo: `data/halo.json` on the website, an object that gives each hex key its number of followers on the list.
 - Both at once, without downloading anything: the [relay](#relay).
 
-Both are small enough for an app to download them and look keys up on its own side. Each app decides what to do with a key that is in neither: for example a push server stays quiet, and a comment shows collapsed.
+An app can download both and look keys up on its own side. On 2026-12-24, the list was 1.2 MB and the halo 4.5 MB, or 0.7 MB and 2.4 MB compressed. Each app decides what to do with a key that is in neither: for example a push server stays quiet, and a comment shows collapsed.
 
 Agate does not replace a follow-based web of trust: keep yours for the home feed, and use Agate for the strangers who come to you.
 
@@ -90,7 +90,7 @@ Agate can also have moderators: keys chosen by hand, whose opinions are shown wi
 - **A stranger waits.** Someone who is not on the list and whom fewer than two people on it follow stays unknown until somebody reads them.
 - **Following is not vouching.** People follow to keep an eye on someone, or to follow back. Two people on the list who follow back everyone are enough to put any key in the halo, and `follows` in the exclusions is the way to stop it.
 - **Reporting can be wrong.** Two people on the list are enough to take any key out of the halo, a well-known one too. `keep` and `reports` in the exclusions are the ways to correct it.
-- **Some people on the list publish no follow list.** They bring no one into the halo. On 2026-12-20, no follow list was found for 184 of the 631 keys.
+- **Some people on the list publish no follow list.** They bring no one into the halo. On 2026-12-24, no follow was found for 5,805 of the 18,949 keys.
 - **Follow lists get old.** A key that went bad stays in the halo until it is unfollowed, reported or excluded.
 
 ## Running it
@@ -108,7 +108,7 @@ cargo run --release -- site
 
 It also asks for the opinions on the reports, those of the people on the list and of the moderators on their own, so a flood cannot hide them.
 
-`sync` stops when every key was read recently, or after `--minutes`, and the next one goes on from there. The first one takes a few minutes. A `sync` that is cut short only loses the keys it was reading. Only one `sync` runs on a store at a time.
+`sync` stops when every key was read recently, or after `--minutes`, and the next one goes on from there. With a list of 19,000 keys, the first one can take hours. A `sync` that is cut short only loses the keys it was reading. Only one `sync` runs on a store at a time.
 
 The list is read from nostr-allowlist. `sync --allowlist` reads it from another address or from a folder, with the same files: `pubkeys.txt`, `reviews.txt` and `removed.txt`. So anyone can run Agate around a list of their own. `sync` leaves a copy next to the store, which the other commands read, and goes on with the last copy when the list cannot be downloaded.
 
