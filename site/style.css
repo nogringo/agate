@@ -505,6 +505,77 @@ select {
   background: var(--hue);
 }
 
+/* Stats */
+
+.uses {
+  margin-top: 1rem;
+}
+
+.chip:has(input:checked) .n {
+  color: inherit;
+}
+
+.ranking {
+  width: 100%;
+  margin-top: 1.25rem;
+  border-collapse: collapse;
+}
+
+.ranking th,
+.ranking td {
+  padding: 0.45rem 0.5rem;
+  border-bottom: 1px solid var(--line);
+  text-align: left;
+}
+
+.ranking thead th {
+  color: var(--soft);
+  font-size: var(--step--1);
+  font-weight: 400;
+  white-space: nowrap;
+}
+
+.ranking tbody th {
+  width: 17rem;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.ranking .keys,
+.ranking .count {
+  width: 4.5rem;
+  text-align: right;
+}
+
+.ranking .state {
+  width: 6.5rem;
+  padding-left: 1.5rem;
+  white-space: nowrap;
+}
+
+.ranking .count,
+.ranking .state {
+  color: var(--soft);
+  font-size: var(--step--1);
+}
+
+.bar {
+  display: block;
+  min-width: 2px;
+  height: 0.75rem;
+  border-radius: 0 4px 4px 0;
+  background: var(--comment);
+}
+
+.silent .bar {
+  background: color-mix(in oklab, var(--soft) 45%, var(--stone));
+}
+
+.ranking .silent .state {
+  color: var(--ink);
+  font-weight: 650;
+}
+
 /* One key */
 
 .profile {
@@ -945,8 +1016,20 @@ textarea {
     border-top: 1px solid var(--line);
   }
 
-  .rank {
+  .rank,
+  .ranking .track,
+  .ranking .count {
     display: none;
+  }
+
+  .ranking tbody th {
+    width: auto;
+  }
+
+  .ranking .keys,
+  .ranking .state {
+    width: 1%;
+    padding-left: 0.25rem;
   }
 
   .strip-track {

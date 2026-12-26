@@ -1,5 +1,6 @@
 mod allowlist;
 mod cases;
+mod checks;
 mod directory;
 mod exclusions;
 mod files;
@@ -12,9 +13,11 @@ mod queue;
 mod relay;
 mod reporters;
 mod site;
+mod stats;
 mod store;
 mod sweep;
 mod sync;
+mod usage;
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -28,11 +31,13 @@ use nostr_sdk::prelude::{EventId, PublicKey, RelayUrl};
 
 use crate::allowlist::Allowlist;
 use crate::cases::Cases;
+use crate::checks::Checks;
 use crate::exclusions::Exclusions;
 use crate::follows::Follows;
 use crate::journal::Journal;
 use crate::lists::{Lists, Rules};
 use crate::reporters::Reporters;
+use crate::stats::Stats;
 
 const DEFAULT_RELAYS: [&str; 2] = ["wss://relay.primal.net", "wss://relay.ditto.pub"];
 
@@ -120,6 +125,8 @@ async fn main() -> Result<()> {
     };
     let copy = cli.db.join("allowlist");
     let follows = || Follows::open(&cli.db.join("follows"));
+    // Next to the store, since deleting it is how to read everything again.
+    let history = cli.db.with_file_name("stats.jsonl");
 
     match cli.command {
         Command::Sync {
@@ -132,6 +139,7 @@ async fn main() -> Result<()> {
             let _lock = files::lock(&cli.db.join("sync.lock"))?;
             let scope = sync::Scope {
                 store: &cli.db,
+                history: &history,
                 listed: &Allowlist::update(&allowlist, &copy)?,
                 rules,
                 relays: &relays,
@@ -158,7 +166,8 @@ async fn main() -> Result<()> {
             let reporters = Reporters::load(&db).await?;
             let lists = Lists::new(&listed, follows()?.followers(), reporters, rules);
             let cases = Cases::new(&db, &lists).await?;
-            site::write(&db, &lists, &cases, &out).await
+            let stats = Stats::new(&db, &listed.keys, &Checks::load(&cli.db)?).await?;
+            site::write(&db, &lists, &cases, &stats, &out).await
         }
         Command::Relay { listen } => relay::run(db, &cli.db, listen).await,
     }

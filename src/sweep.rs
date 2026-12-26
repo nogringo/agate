@@ -5,6 +5,7 @@ use nostr_sdk::prelude::*;
 use crate::cases::Cases;
 use crate::lists::Lists;
 use crate::store::scan;
+use crate::usage;
 
 const IDS_PER_REQUEST: usize = 500;
 
@@ -12,6 +13,7 @@ const IDS_PER_REQUEST: usize = 500;
 /// reports of the list, and the opinions on them.
 pub async fn sweep(db: &NostrLmdb, lists: &Lists<'_>, cases: &Cases) -> Result<usize> {
     let opinions = cases.proofs();
+    let lists_read = usage::lists();
     let mut useless = Vec::new();
     let judge = |event: Event| {
         let by = &event.pubkey;
@@ -20,7 +22,7 @@ pub async fn sweep(db: &NostrLmdb, lists: &Lists<'_>, cases: &Cases) -> Result<u
             Kind::RelayList => lists.knows(by),
             Kind::Reporting | Kind::EventDeletion => lists.listed.keys.contains(by),
             Kind::Label => opinions.contains(&event.id),
-            _ => false,
+            kind => lists_read.contains(&kind) && lists.listed.keys.contains(by),
         };
         if !useful {
             useless.push(event.id);
@@ -55,15 +57,18 @@ mod tests {
                 .tag(Tag::public_key(stranger.public_key()))
                 .finalize(by)
         };
+        let servers = |of: &Keys| EventBuilder::new(Kind::BlossomServerList, "").finalize(of);
         let useful = [
             profile(&ann)?,
             profile(&poster)?,
             profile(&moderator)?,
             EventBuilder::new(Kind::RelayList, "").finalize(&poster)?,
+            servers(&ann)?,
             report(&ann)?,
         ];
         let useless = [
             profile(&stranger)?,
+            servers(&poster)?,
             report(&poster)?,
             // What Agate stored before it only had a list and its halo.
             EventBuilder::new(Kind::LongFormTextNote, "")

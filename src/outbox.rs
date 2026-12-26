@@ -27,16 +27,19 @@ impl RelayLists {
     fn add(&mut self, list: &Event) {
         let mut write = Vec::new();
         for (relay, marker) in nip65::extract_relay_list(list) {
-            if !relay.scheme().is_secure() || relay.is_onion() || relay.is_local_addr() {
-                continue;
-            }
-            if marker != Some(RelayMetadata::Read) && !write.contains(&relay) {
+            let writes = marker != Some(RelayMetadata::Read);
+            if writes && reachable(&relay) && !write.contains(&relay) {
                 write.push(relay);
             }
         }
         write.truncate(LISTED_RELAYS);
         self.0.insert(list.pubkey, write);
     }
+}
+
+/// Whether anyone can reach a relay, and not only the person who names it.
+pub fn reachable(relay: &RelayUrl) -> bool {
+    relay.scheme().is_secure() && !relay.is_onion() && !relay.is_local_addr()
 }
 
 /// Which relays to ask about which keys.

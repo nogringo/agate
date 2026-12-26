@@ -11,12 +11,26 @@ const PAGE = 200;
 const ACTS_SHOWN = 3;
 const RESULTS_SHOWN = 100;
 const VOUCHERS_SHOWN = 10;
+const RANKS_SHOWN = 10;
 // How much of a key src/site.rs writes to name a follower.
 const KEY_START = 16;
 // The bands of the stone on the home page: the halo by number of followers, up to the next one.
 const HALO_BANDS = [0, 3, 5, 10, 20, 50];
 // What a key was listed for when one work was enough. `reviewed` is for those read since.
 const WORKS = { spec: "Spec", theme: "Theme", article: "Article", repo: "Repository", app: "App", wiki: "Wiki article", site: "Website", music: "Music", book: "Book" };
+// The lists that src/usage.rs reads, in the order of the page.
+const RELAY_USES = {
+  write: { name: "Publishing", says: "say where they publish", list: "NIP-65, kind 10002" },
+  read: { name: "Mentions", says: "say where they read replies and mentions", list: "NIP-65, kind 10002" },
+  messages: { name: "Private messages", says: "say where they receive private messages", list: "NIP-17, kind 10050" },
+  search: { name: "Search", says: "say where they search", list: "NIP-51, kind 10007" },
+  favorites: { name: "Favorites", says: "say which relays they like to browse", list: "NIP-51, kind 10012" },
+  groups: { name: "Encrypted groups", says: "say where to find the keys that let others add them to an encrypted group", list: "kind 10051" },
+};
+const SERVER_USES = {
+  files: { name: "Their files", says: "say which servers keep their files", list: "BUD-03, kind 10063" },
+  inbox: { name: "Inbox", says: "say which servers receive the files that others send them", list: "kind 11708" },
+};
 const REMOVED_FOR = { spam: "spam", scam: "a scam", nsfw: "unmarked NSFW content", harassment: "harassment", compromised: "a compromised key", illegal: "illegal content" };
 // EXCERPT_CHARS in src/cases.rs.
 const OPINION_CHARS = 280;
@@ -247,6 +261,7 @@ const SORTS = {
 };
 const picks = { sort: "most", limit: PAGE };
 const haloPicks = { limit: PAGE };
+const statsPicks = {};
 
 function why({ review }) {
   if (!review) return "No reason was found";
@@ -303,6 +318,124 @@ function homeView() {
       ),
     ),
     h("p", { class: "lede" }, "Relays and apps can download both to let in the strangers worth hearing from. A key that is in neither is unknown, and unknown is not a no."),
+    h("p", { class: "lede" }, "The list also tells ", h("a", { href: "#/stats" }, "which relays, servers and domains people use"), ", without the bots."),
+  ];
+}
+
+const percent = (part, whole) => {
+  const share = (100 * part) / whole;
+  if (share > 0 && share < 1) return "<1%";
+  return share > 99 && share < 100 ? ">99%" : `${Math.round(share)}%`;
+};
+
+// What came of the last test of a name. A server answers or not, a domain can also be wrong
+// about some of the people who name it.
+function lastTest({ tested, working = 0, silent = 0 }, isServer) {
+  if (!tested) return { says: "Not known" };
+  if (silent === tested) return { says: "Silent", silent: true };
+  return { says: isServer ? "Answers" : `${percent(working, tested)} valid` };
+}
+
+function rankingTable(column, { people: users, top }, isServer) {
+  const line = ({ name, people: n, ...tested }) => {
+    const { says, silent } = lastTest(tested, isServer);
+    const bar = h("span", { class: "bar" });
+    bar.style.width = `${(100 * n) / users}%`;
+    return h(
+      "tr",
+      { class: silent && "silent" },
+      h("th", { scope: "row" }, name),
+      h("td", { class: "track", "aria-hidden": "true" }, bar),
+      h("td", { class: "keys" }, percent(n, users)),
+      h("td", { class: "count" }, fmt(n)),
+      h("td", { class: "state" }, says),
+    );
+  };
+  const rows = h("tbody", {}, top.slice(0, RANKS_SHOWN).map(line));
+  const rest = top.length > RANKS_SHOWN && h("button", { class: "more", type: "button" }, `Show ${fmt(top.length - RANKS_SHOWN)} more`);
+  if (rest) {
+    rest.addEventListener("click", () => {
+      rows.append(...top.slice(RANKS_SHOWN).map(line));
+      rest.remove();
+    });
+  }
+  const head = (name, attrs) => h("th", { scope: "col", ...attrs }, name);
+  return [
+    h(
+      "table",
+      { class: "ranking" },
+      h("thead", {}, h("tr", {}, head(column), h("td", { class: "track" }), head("Share", { class: "keys" }), head("People", { class: "count" }), head("Last test", { class: "state" }))),
+      rows,
+    ),
+    rest,
+  ].filter(Boolean);
+}
+
+// People name relays and servers in several lists, one for each use. One is shown at a time.
+function byUse(uses, rankings, picked, draw) {
+  const there = Object.keys(uses).filter((use) => rankings[use]);
+  if (!there.length) return h("p", { class: "lede" }, "No one on the list names any.");
+  if (!there.includes(statsPicks[picked])) statsPicks[picked] = there[0];
+  const shown = h("div", {});
+  const show = (use) => shown.replaceChildren(...draw(rankings[use], uses[use]));
+  const choices = there.map((use) => {
+    const radio = h("input", { type: "radio", id: `${picked}-${use}`, name: picked, value: use, checked: statsPicks[picked] === use });
+    radio.addEventListener("change", () => {
+      statsPicks[picked] = use;
+      show(use);
+    });
+    return h("label", { class: "chip" }, radio, uses[use].name, h("span", { class: "n" }, fmt(rankings[use].people)));
+  });
+  show(statsPicks[picked]);
+  return [h("fieldset", { class: "uses" }, h("legend", { class: "hidden" }, "What for"), h("div", { class: "chips" }, choices)), shown];
+}
+
+function statsView() {
+  document.title = "What the list uses, Agate";
+  const intro = h("header", { class: "intro" }, h("h1", {}, "What the list uses"));
+  const stats = need("stats", (stats) => stats, again);
+  if (!stats) return [intro, h("p", { class: "notice" }, stats === undefined ? "Loading the stats..." : missing("The stats"))];
+
+  const { people: all, min_people: min, relays, blossom, lightning, nip05 } = stats;
+  intro.append(
+    h("p", { class: "lede" }, `The relays, the servers and the addresses that the ${fmt(all)} people on the list name. Each of them was read, so no bot or throwaway key is counted here.`),
+    h("p", { class: "lede" }, "This is what they name, which is not always what they use: apps fill much of it for them, and some of it is years old."),
+  );
+  const have = ({ people: n }, what) => `${count(n, "person", "people")} on the list, ${percent(n, all)} of it, ${what}.`;
+  const servers = (kind) => (ranking, { says, list }) => {
+    const { tested, silent = 0, top } = ranking;
+    return [
+      h("p", { class: "lede" }, have(ranking, `${says} (${list})`), tested > 0 && ` ${percent(silent, tested)} of the times they name a ${kind}, it no longer answers.`),
+      ...(top.length ? rankingTable(capital(kind), ranking, true) : [h("p", { class: "caption" }, `No ${kind} is named by ${fmt(min)} people yet, so none is shown.`)]),
+    ];
+  };
+  const domains = (ranking, works) => {
+    const { tested, working = 0, alone, top } = ranking;
+    return [
+      h(
+        "p",
+        { class: "lede" },
+        have(ranking, "have one"),
+        tested > 0 && ` ${works} ${percent(working, tested)} of them.`,
+        alone > 0 && ` ${count(alone, "person has", "people have")} a domain that no one else on the list uses.`,
+      ),
+      top.length > 0 && rankingTable("Domain", ranking, false),
+    ];
+  };
+  const section = (title, ...content) => h("section", { class: "given" }, [h("h2", {}, title), content].flat(Infinity));
+  return [
+    intro,
+    section("Relays", byUse(RELAY_USES, relays, "relays", servers("relay"))),
+    section("Blossom servers", byUse(SERVER_USES, blossom, "blossom", servers("server"))),
+    section("Lightning addresses", domains(lightning, "The domain takes payments for")),
+    section("NIP-05 addresses", domains(nip05, "The domain confirms it for")),
+    h(
+      "p",
+      { class: "source" },
+      `A share is out of the people who name at least one, and someone can name several relays or servers. A name that fewer than ${fmt(min)} people use is not shown, since it could point at one of them. Relays and servers are called every day from the server of Agate, and are silent when they miss two calls in a row, until they answer again. Addresses are looked up every week: one is valid when its domain takes payments for it, or gives the name to the key. `,
+      h("a", { href: "data/stats.json", download: true }, "Download the stats as JSON"),
+      ".",
+    ),
   ];
 }
 
@@ -1006,7 +1139,7 @@ function route() {
   if (kind === "moderation") return { kind, arg, id: arg ? `${kind}/${arg}` : kind };
   if (kind === "search" && arg.trim()) return { kind, arg: arg.trim(), id: "search" };
   if (kind === "") return { kind: "home", id: "" };
-  return (kind === "list" || kind === "halo") && !arg ? { kind, id: kind } : { kind: "lost", id: "lost" };
+  return ["list", "halo", "stats"].includes(kind) && !arg ? { kind, id: kind } : { kind: "lost", id: "lost" };
 }
 
 const scrolls = new Map();
@@ -1020,14 +1153,14 @@ function render({ typing = false, still = false } = {}) {
   awaited.clear();
   if (!still) files.forEach((data, name) => data === null && files.delete(name));
 
-  if (["home", "list", "halo"].includes(to.kind) || to.id === "moderation") lastPlace = to.id;
+  if (["home", "list", "halo", "stats"].includes(to.kind) || to.id === "moderation") lastPlace = to.id;
   if (to.kind !== "search") input.value = "";
   else if (document.activeElement !== input) input.value = to.arg;
 
   const tab = (kind, name, n) => h("a", { href: `#/${kind}`, "aria-current": to.kind === kind ? "page" : null }, name, n != null && [" ", h("span", { class: "n" }, fmt(n))]);
   nav.replaceChildren(tab("list", "The list", listed.size), tab("halo", "The halo", haloSize), tab("moderation", "Moderation"));
 
-  const views = { home: homeView, list: listView, halo: haloView, key: () => keyView(to.arg), search: () => searchView(to.arg), moderation: () => (to.arg ? caseView(to.arg) : moderationView()), lost };
+  const views = { home: homeView, list: listView, halo: haloView, stats: statsView, key: () => keyView(to.arg), search: () => searchView(to.arg), moderation: () => (to.arg ? caseView(to.arg) : moderationView()), lost };
   const writing = still && view.contains(document.activeElement) ? document.activeElement : null;
   const content = views[to.kind]();
   view.replaceChildren(...[content].flat(Infinity).filter(Boolean));

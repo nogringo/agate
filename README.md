@@ -103,7 +103,7 @@ cargo run --release -- site
 
 `sync` downloads the list, then reads from relays what it needs to build the halo. It takes the keys in this order:
 
-1. The people on the list, every day: their follow list (`kind:3`), their profile (`kind:0`), their relays (`kind:10002`), their reports (`kind:1984`), and the deletions (`kind:5`) of the reports they took back.
+1. The people on the list, every day: their follow list (`kind:3`), their profile (`kind:0`), their relays (`kind:10002`), their other lists of relays and servers (see [Stats](#stats)), their reports (`kind:1984`), and the deletions (`kind:5`) of the reports they took back.
 2. The people in the halo and those that the reports took out of it, every month, the most followed first: their profile and their relays.
 
 It also asks for the opinions on the reports, those of the people on the list and of the moderators on their own, so a flood cannot hide them.
@@ -114,11 +114,38 @@ The list is read from nostr-allowlist. `sync --allowlist` reads it from another 
 
 `sync` asks a few relays about every key, `--relay` to choose them. For the people on the list it then follows the outbox model (NIP-65): it asks their write relays too, until three of them answered. `--no-outbox` keeps to the first relays. A relay that refuses a request, goes silent or drops the connection is named in the output, and a `--relay` relay is left alone after three failed requests. A key that none of them answered about waits for the next `sync`.
 
-The store only holds what the lists need: who the people on the list, in the halo and taken out of it are, the reports, and the opinions on them, the first 100 of the keys outside the list for each report. The rest is deleted at the end of each `sync`. The follow lists and `journal.jsonl`, which says when each key was last read, are next to it. To read everything again, delete the folder of the store.
+The store only holds what the lists and the stats need: who the people on the list, in the halo and taken out of it are, the relays and the servers that the list names, the reports, and the opinions on them, the first 100 of the keys outside the list for each report. The rest is deleted at the end of each `sync`. The follow lists and `journal.jsonl`, which says when each key was last read, are next to it. To read everything again, delete the folder of the store.
 
 `halo` prints the halo as JSON, each key with its number of followers on the list. `halo --proofs` prints who these followers are instead, with the id of each follow list. `--min-followers` sets how many people on the list have to follow a key, 2 unless you say otherwise. Give the same number to every command.
 
 `exclusions.txt` and `moderators.txt` hold one npub or hex key per line, and `#` opens a comment. `--exclusions` and `--moderators` read them from elsewhere.
+
+Then it tests what the [stats](#stats) tell about: once a day the relays and the Blossom servers that 5 people on the list or more name, or after 6 hours when they were silent, and once a week the Lightning and NIP-05 addresses, or the next day when their domain did not answer. With `--minutes`, the tests that did not fit wait for the next `sync`.
+
+## Stats
+
+The Stats page of the website, linked from its home page, counts what the people on the list name. Every person counted was read, so there are no bots and no throwaway keys in it. The halo is left out, since no one read it.
+
+People name relays and servers in several lists, and each one is counted apart:
+
+| What for | List |
+| --- | --- |
+| Relays to publish, and relays for replies and mentions | `kind:10002` (NIP-65) |
+| Relays for private messages | `kind:10050` (NIP-17) |
+| Relays for search | `kind:10007` (NIP-51) |
+| Favorite relays | `kind:10012` (NIP-51) |
+| Relays that hold the keys to be added to encrypted groups | `kind:10051` |
+| Blossom servers for their own files | `kind:10063` (BUD-03) |
+| Blossom servers for the files that others send them | `kind:11708` ([Inbox servers](https://openspecs.uid.ovh/spec/npub1kg4sdvz3l4fr99n2jdz2vdxe2mpacva87hkdetv76ywacsfq5leqquw5te/bud-inbox-servers)) |
+
+It also counts the domains of their Lightning and NIP-05 addresses, from their profile.
+
+- What people name is not always what they use. Apps fill much of it for them, and a list can be years old.
+- Everything is tested from the machine that runs `sync`, and what misses two calls in a row is silent. Some relays cannot be reached from some networks, so run `sync` on a server to trust these tests. A relay has to open a connection. A Blossom server, asked for a file that no one has, has to say so, and a website that took its place does not. Only `wss://` relays that anyone can reach are counted.
+- A NIP-05 address is valid when its domain gives the name to the key, without a redirect. A Lightning address is valid when its domain takes payments for it, which does not say whose it is. An address whose domain refuses to say is left out of the share.
+- A name that fewer than 5 people use is counted in the totals and not shown, since it could point at one of them.
+
+`data/stats.json` on the website holds the 100 most used names of each list. `sync` also adds these stats once a week to `stats.jsonl`, next to the folder of the store, once it has read all there is to read: relays do not keep what an event replaced, so the past cannot be counted later. Keep this file when you delete the store.
 
 ## Website
 

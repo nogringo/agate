@@ -12,6 +12,7 @@ use crate::cases::{Cases, Opinion, Report, Stance, excerpt, names};
 use crate::exclusions::Exclusions;
 use crate::files;
 use crate::lists::Lists;
+use crate::stats::Stats;
 use crate::store;
 
 /// The halo holds thousands of keys, and few readers go past the first ones.
@@ -160,7 +161,13 @@ struct Voice<'a> {
 }
 
 /// Writes all that the website shows.
-pub async fn write(db: &NostrLmdb, lists: &Lists<'_>, cases: &Cases, out: &Path) -> Result<()> {
+pub async fn write(
+    db: &NostrLmdb,
+    lists: &Lists<'_>,
+    cases: &Cases,
+    stats: &Stats,
+    out: &Path,
+) -> Result<()> {
     std::fs::create_dir_all(out)?;
     let listed = profiles(db, lists.listed.keys.iter().copied()).await?;
     let around = lists.halo.keys().chain(lists.taken_out.keys());
@@ -170,6 +177,7 @@ pub async fn write(db: &NostrLmdb, lists: &Lists<'_>, cases: &Cases, out: &Path)
     files::replace(&out.join("list.json"), &serde_json::to_vec(&data)?)?;
     let moderation = moderation(db, lists, cases).await?;
     put(&out.join("moderation.json"), &moderation)?;
+    put(&out.join("stats.json"), stats)?;
     write_halo(lists, &around, out)?;
     neighbours(lists, around, &out.join("keys"))?;
 
@@ -406,6 +414,7 @@ mod tests {
 
     use super::*;
     use crate::cases::NAMESPACE;
+    use crate::checks::Checks;
     use crate::follows::Followers;
     use crate::lists::tests::{following, listing, reporting, rules};
     use crate::reporters::Reporters;
@@ -475,7 +484,8 @@ mod tests {
         let out = path.join("site");
         std::fs::create_dir_all(out.join("halo"))?;
         std::fs::write(out.join("halo/1.json"), "[]")?;
-        write(&db, &lists, &cases, &out).await?;
+        let stats = Stats::new(&db, &listed.keys, &Checks::default()).await?;
+        write(&db, &lists, &cases, &stats, &out).await?;
         assert!(!out.join("halo/1.json").exists());
         let read = |name: &str| -> Result<Value> {
             let file = std::fs::read(out.join(format!("{name}.json")))?;

@@ -11,6 +11,7 @@ use nostr_sdk::prelude::*;
 
 use crate::allowlist::Allowlist;
 use crate::cases::{Cases, NAMESPACE, Opinion};
+use crate::checks::Checks;
 use crate::directory::Directory;
 use crate::follows::Follows;
 use crate::journal::{Journal, Step};
@@ -19,7 +20,9 @@ use crate::outbox::{Plan, RelayLists};
 use crate::queue::{self, Batch};
 use crate::reporters::Reporters;
 use crate::site;
+use crate::stats::Stats;
 use crate::sweep::sweep;
+use crate::usage::{self, Usage};
 
 const PAGE_SIZE: usize = 500;
 const PAGE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -38,7 +41,7 @@ const FAILURES_ALLOWED: usize = 3;
 
 /// All that there is to read about keys on the list.
 fn signed_by(keys: &[PublicKey]) -> Vec<Filter> {
-    let mut filters = latest(&[Kind::Metadata, Kind::RelayList], keys);
+    let mut filters = latest(&[vec![Kind::Metadata], usage::lists()].concat(), keys);
     filters.extend(latest(&[Kind::ContactList], keys));
     filters.extend(latest(&[Kind::Reporting], keys));
     // The reports and the opinions that their author took back (NIP-09). The store drops them.
@@ -155,6 +158,8 @@ impl Cursor {
 pub struct Scope<'a> {
     /// The folder of the event store.
     pub store: &'a Path,
+    /// Where the stats of each week are kept.
+    pub history: &'a Path,
     pub listed: &'a Allowlist,
     pub rules: &'a Rules,
     /// The relays of the command line, asked about every key.
@@ -199,7 +204,7 @@ pub async fn run(
     // Keys that no relay answered about: they wait for the next sync.
     let mut unanswered = HashSet::new();
     let mut heard_opinions = false;
-    loop {
+    let complete = loop {
         // The reports change nothing about whom to read, so they are counted at the end.
         let (followers, reporters) = (follows.followers(), Reporters::default());
         let lists = Lists::new(scope.listed, followers, reporters, scope.rules);
@@ -225,7 +230,7 @@ pub async fn run(
                 false => "every key was read recently",
             };
             eprintln!("{why}");
-            break;
+            break !over && unanswered.is_empty();
         };
 
         let answered = match step {
@@ -244,7 +249,7 @@ pub async fn run(
             eprintln!("no relay answered about {} {what}", keys.len());
             unanswered.extend(keys);
         }
-    }
+    };
     client.shutdown().await;
 
     let (followers, reporters) = (follows.followers(), Reporters::load(db).await?);
@@ -252,8 +257,18 @@ pub async fn run(
     let cases = Cases::new(db, &lists).await?;
     sweep(db, &lists, &cases).await?;
     Directory::new(db, &lists).await?.save(scope.store)?;
+
+    let usage = Usage::load(db, &scope.listed.keys).await?;
+    let mut checks = Checks::load(scope.store)?;
+    let end = scope.time.map(|time| started + time);
+    let tested = checks.run(&usage, scope.store, end).await?;
+    let stats = Stats::of(&usage, scope.listed.keys.len(), &checks);
+    // Half a reading would pass for a week when people used less.
+    if complete && tested && stats.record(scope.history)? {
+        eprintln!("recorded the stats of the week");
+    }
     if let Some(out) = scope.site {
-        site::write(db, &lists, &cases, out).await?;
+        site::write(db, &lists, &cases, &stats, out).await?;
     }
     Ok(())
 }
