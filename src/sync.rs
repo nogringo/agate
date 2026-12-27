@@ -256,7 +256,11 @@ pub async fn run(
     let lists = Lists::new(scope.listed, followers, reporters, scope.rules);
     let cases = Cases::new(db, &lists).await?;
     sweep(db, &lists, &cases).await?;
-    Directory::new(db, &lists).await?.save(scope.store)?;
+    // Without a last directory, or with one of an older version, every date starts again.
+    let last = Directory::load(scope.store).unwrap_or_default();
+    let directory = Directory::new(db, &lists, &last).await?;
+    directory.save(scope.store)?;
+    drop((last, directory));
 
     let usage = Usage::load(db, &scope.listed.keys).await?;
     let mut checks = Checks::load(scope.store)?;

@@ -28,7 +28,7 @@ That day, 217 keys of the list were followed by no one else on it. They are the 
 
 - The list: [`pubkeys.txt`](https://raw.githubusercontent.com/nogringo/nostr-allowlist/main/pubkeys.txt), one hex key per line.
 - The halo: `data/halo.json` on the website, an object that gives each hex key its number of followers on the list.
-- Both at once, without downloading anything: the [relay](#relay).
+- Both at once, without downloading anything: the [relay](#relay), which also signs [assertions](#assertions) for the apps that support NIP-85.
 
 An app can download both and look keys up on its own side. On 2026-12-24, the list was 1.2 MB and the halo 4.5 MB, or 0.7 MB and 2.4 MB compressed. Each app decides what to do with a key that is in neither: for example a push server stays quiet, and a comment shows collapsed.
 
@@ -183,6 +183,48 @@ A key that is not on the relay is unknown, so an app has to keep another source 
 
 `sync` can run on the same store at the same time, and the relay picks up what changed within 30 seconds of its end. Until a first `sync` ended, the relay does not start. Restart it after replacing the folder of the store.
 
+## Assertions
+
+The relay is also a provider of trusted assertions (NIP-85). An app names a key in `#d`, and the relay signs what the lists say about it (`kind:30382`):
+
+```json
+["REQ", "a", { "kinds": [30382], "authors": ["<key of the provider>"], "#d": ["<hex key>"] }]
+```
+
+| Tag | What it says |
+| --- | --- |
+| `rank` | `100` on the list, `50` in the halo, `0` taken out of the halo by the reports |
+| `followers` | How many people on the list follow the key |
+| `reports_cnt_recd` | How many people on the list reported it |
+
+The whole halo has the same rank, since [nothing shows](#why-two-followers) that more followers make a cleaner key. An app that wants to ask for more has `followers`.
+
+Any other key gets no assertion: it is unknown, and unknown is not a no. That includes the keys kept out of the halo by hand and those taken off the list, since many of these only asked not to have their work passed around.
+
+Assertions are made on request and never stored, so a filter without `#d` brings back none. An assertion has the date when what it says last changed: asking twice gives the same event id, and an app that has it already can skip it. When a key becomes unknown, nothing replaces its last assertion, so an app should not keep one forever.
+
+To choose Agate, a user names its key and its relay in their `kind:10040`:
+
+```json
+{
+  "kind": 10040,
+  "tags": [
+    ["30382:rank", "<key of the provider>", "wss://agate.uid.ovh"],
+    ["30382:followers", "<key of the provider>", "wss://agate.uid.ovh"],
+    ["30382:reports_cnt_recd", "<key of the provider>", "wss://agate.uid.ovh"]
+  ],
+  "content": ""
+}
+```
+
+The relay gives its key in its description (NIP-11) and in its log. It signs with the secret key, nsec or hex, that `provider.key` holds, or the file that `--key` gives, and without that file it signs nothing. `--website` puts the address of the website in the profile of the key, which the relay signs on request too.
+
+```sh
+(umask 077; openssl rand -hex 32 > provider.key)
+```
+
+Keep a copy of this file: with another key, everyone who chose this provider has to choose again.
+
 ## Server
 
 The lists need no daemon. On a server, a timer runs `sync`, which updates the page, and a web server serves the `site` folder. `deploy/` holds a systemd service with its timer, and a Caddyfile.
@@ -201,9 +243,10 @@ sudo systemctl enable --now agate.timer
 
 A sync that fails shows in `systemctl status agate` and in `journalctl -u agate`, and the page keeps the lists of the last one that worked. For the web server, put your domain in `deploy/Caddyfile` and give it to Caddy. Put it in the `og:url` and `og:image` tags of `site/index.html` too: link previews need full addresses.
 
-The relay is the only part that keeps running. Once a first `sync` ended, start it: the Caddyfile serves it at the address of the website, `wss://` and your domain.
+The relay is the only part that keeps running. Once a first `sync` ended, start it: the Caddyfile serves it at the address of the website, `wss://` and your domain. Put your domain in `deploy/agate-relay.service` too. The first line makes the key that signs the [assertions](#assertions): leave it out to sign none.
 
 ```sh
+sudo -u agate sh -c 'umask 077; openssl rand -hex 32 > /var/lib/agate/provider.key'
 sudo cp deploy/agate-relay.service /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now agate-relay.service

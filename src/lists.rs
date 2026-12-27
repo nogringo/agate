@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use nostr_sdk::prelude::*;
+use serde::{Deserialize, Serialize};
 
 use crate::allowlist::Allowlist;
 use crate::exclusions::Exclusions;
@@ -17,6 +18,15 @@ pub struct Rules {
     pub min_followers: usize,
     /// Keys whose opinions on the reports show with their name, wherever they stand.
     pub moderators: BTreeSet<PublicKey>,
+}
+
+/// Where Agate has a key that it knows.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Place {
+    List,
+    Halo,
+    TakenOut,
 }
 
 /// Who Agate knows: the people on the list, those in its halo, and those that the reports took
@@ -68,6 +78,14 @@ impl<'a> Lists<'a> {
         self.listed.keys.contains(key)
             || self.halo.contains_key(key)
             || self.taken_out.contains_key(key)
+    }
+
+    /// Every key that Agate knows, with its place.
+    pub fn places(&self) -> impl Iterator<Item = (PublicKey, Place)> {
+        let listed = self.listed.keys.iter().map(|key| (*key, Place::List));
+        let halo = self.halo.keys().map(|key| (*key, Place::Halo));
+        let taken_out = self.taken_out.keys().map(|key| (*key, Place::TakenOut));
+        listed.chain(halo).chain(taken_out)
     }
 
     /// Whether the reports of `key` are read.

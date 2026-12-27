@@ -19,6 +19,7 @@ use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 
 use crate::directory::Directory;
+use crate::provider::Provider;
 use crate::store;
 
 const KINDS: [Kind; 3] = [Kind::Metadata, Kind::RelayList, Kind::Reporting];
@@ -39,26 +40,37 @@ struct Relay {
     db: NostrLmdb,
     store: PathBuf,
     directory: RwLock<Arc<Directory>>,
+    provider: Option<Provider>,
     reads: Semaphore,
     connections: Arc<Semaphore>,
 }
 
 /// Serves the store that `agate sync` fills, which may run at the same time.
-pub async fn run(db: NostrLmdb, store: &Path, listen: SocketAddr) -> Result<()> {
+pub async fn run(
+    db: NostrLmdb,
+    store: &Path,
+    listen: SocketAddr,
+    provider: Option<Provider>,
+) -> Result<()> {
     let listener = TcpListener::bind(listen)
         .await
         .with_context(|| format!("cannot listen on {listen}"))?;
-    let relay = Relay::open(db, store)?;
+    match &provider {
+        Some(provider) => eprintln!("signing assertions as {}", provider.key()),
+        None => eprintln!("no key to sign assertions with"),
+    }
+    let relay = Relay::open(db, store, provider)?;
     eprintln!("listening on ws://{}", listener.local_addr()?);
     relay.serve(listener).await
 }
 
 impl Relay {
-    fn open(db: NostrLmdb, store: &Path) -> Result<Arc<Self>> {
+    fn open(db: NostrLmdb, store: &Path, provider: Option<Provider>) -> Result<Arc<Self>> {
         Ok(Arc::new(Self {
             db,
             store: store.to_owned(),
             directory: RwLock::new(Arc::new(Directory::load(store)?)),
+            provider,
             reads: Semaphore::new(READS_AT_ONCE),
             connections: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
         }))
@@ -125,8 +137,8 @@ impl Relay {
                         events.chain([RelayMessage::eose(id.clone())]).collect()
                     }
                     Err(e) => {
-                        eprintln!("could not read the store: {e:#}");
-                        let reason = "error: could not read the store";
+                        eprintln!("could not answer: {e:#}");
+                        let reason = "error: could not answer";
                         vec![RelayMessage::closed(id, reason)]
                     }
                 }
@@ -151,21 +163,64 @@ impl Relay {
         }
     }
 
+    fn description(&self) -> String {
+        let Some(provider) = &self.provider else {
+            return DESCRIPTION.to_owned();
+        };
+        let key = provider.key();
+        format!(
+            "{DESCRIPTION} Name keys in #d to get trusted assertions about them (NIP-85, kind 30382), signed on request by {key}."
+        )
+    }
+
+    /// NIP-11.
+    fn information(&self) -> Value {
+        let mut nips = vec![1, 11, 50];
+        nips.extend(self.provider.is_some().then_some(85));
+        json!({
+            "name": NAME,
+            "description": self.description(),
+            "supported_nips": nips,
+            "version": env!("CARGO_PKG_VERSION"),
+            "limitation": {
+                "max_message_length": MAX_MESSAGE,
+                "max_limit": MAX_LIMIT,
+                "default_limit": MAX_LIMIT,
+                "restricted_writes": true,
+            },
+        })
+    }
+
     async fn find(&self, filters: impl Iterator<Item = Filter>) -> Result<Vec<Event>> {
         let directory = self.directory.read().expect("no holder panics").clone();
         let _turn = self.reads.acquire().await?;
         let mut seen = HashSet::new();
         let mut found = Vec::new();
         for filter in filters {
-            let events = matching(&self.db, &directory, filter).await?;
+            let signed = match &self.provider {
+                Some(provider) => provider.answer(&directory, &filter)?,
+                None => Vec::new(),
+            };
+            let limit = filter.limit.unwrap_or(MAX_LIMIT).min(MAX_LIMIT);
+            let mut events = matching(&self.db, &directory, filter, limit).await?;
+            if !signed.is_empty() {
+                events.extend(signed);
+                events.sort_unstable();
+                events.truncate(limit);
+            }
             found.extend(events.into_iter().filter(|event| seen.insert(event.id)));
         }
         Ok(found)
     }
 }
 
-async fn matching(db: &NostrLmdb, directory: &Directory, mut filter: Filter) -> Result<Vec<Event>> {
-    let limit = filter.limit.take().unwrap_or(MAX_LIMIT).min(MAX_LIMIT);
+async fn matching(
+    db: &NostrLmdb,
+    directory: &Directory,
+    mut filter: Filter,
+    limit: usize,
+) -> Result<Vec<Event>> {
+    filter.limit = None;
     let mut kinds = BTreeSet::from(KINDS);
     if let Some(asked) = &filter.kinds {
         kinds.retain(|kind| asked.contains(kind));
@@ -244,26 +299,11 @@ async fn welcome(
             (header::CONTENT_TYPE, "application/nostr+json"),
             (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
         ];
-        return (headers, information().to_string()).into_response();
+        return (headers, relay.information().to_string()).into_response();
     }
-    format!("{DESCRIPTION}\n\nThis is a Nostr relay: open it with a Nostr client.\n")
+    let description = relay.description();
+    format!("{description}\n\nThis is a Nostr relay: open it with a Nostr client.\n")
         .into_response()
-}
-
-/// NIP-11.
-fn information() -> Value {
-    json!({
-        "name": NAME,
-        "description": DESCRIPTION,
-        "supported_nips": [1, 11, 50],
-        "version": env!("CARGO_PKG_VERSION"),
-        "limitation": {
-            "max_message_length": MAX_MESSAGE,
-            "max_limit": MAX_LIMIT,
-            "default_limit": MAX_LIMIT,
-            "restricted_writes": true,
-        },
-    })
 }
 
 #[cfg(test)]
@@ -328,11 +368,13 @@ mod tests {
         let listed = listing(&[&seed, &creator, &avenger]);
         let followers = Followers::from_lists(&[following(&creator, &[&poster])?]);
         let lists = Lists::new(&listed, followers, Reporters::default(), &rules);
-        let directory = Directory::new(&db, &lists).await?;
+        let directory = Directory::new(&db, &lists, &Directory::default()).await?;
         directory.save(&path)?;
         assert_eq!(Directory::load(&path)?, directory);
 
-        let relay = Relay::open(db, &path)?;
+        let service = Keys::generate();
+        let provider = Provider::new(service.clone(), None);
+        let relay = Relay::open(db, &path, Some(provider))?;
         let ask = async |filter: Value| {
             let answers = relay.answer(&json!(["REQ", "a", filter]).to_string()).await;
             let eose = RelayMessage::eose(SubscriptionId::new("a"));
@@ -363,6 +405,16 @@ mod tests {
         let search = ask(json!({ "search": "dusk", "limit": 1 })).await;
         assert_eq!(search, [creators.id]);
         assert_eq!(ask(json!({ "kinds": [1984], "search": "spam" })).await, []);
+
+        let named = [&creator, &poster, &stranger].map(|keys| keys.public_key().to_hex());
+        let about = |limit: usize| json!({ "kinds": [30382], "#d": named, "limit": limit });
+        let assertions = ask(about(10)).await;
+        assert_eq!(assertions.len(), 2);
+        assert_eq!(ask(about(10)).await, assertions);
+        assert_eq!(ask(about(1)).await, assertions[..1]);
+        assert_eq!(ask(json!({ "kinds": [30382] })).await, []);
+        let service = json!({ "authors": [service.public_key().to_hex()] });
+        assert_eq!(ask(service).await.len(), 1);
 
         let refused = relay.answer(&json!(["EVENT", kept]).to_string()).await;
         assert!(matches!(
@@ -396,7 +448,7 @@ mod tests {
         let mut response = String::new();
         stream.read_to_string(&mut response).await?;
         assert!(response.contains("access-control-allow-origin: *"));
-        assert!(response.contains(r#""supported_nips":[1,11,50]"#));
+        assert!(response.contains(r#""supported_nips":[1,11,50,85]"#));
 
         server.abort();
         std::fs::remove_dir_all(path)?;

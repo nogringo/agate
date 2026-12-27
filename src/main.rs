@@ -9,6 +9,7 @@ mod journal;
 mod keys;
 mod lists;
 mod outbox;
+mod provider;
 mod queue;
 mod relay;
 mod reporters;
@@ -27,7 +28,7 @@ use std::time::Duration;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use nostr_lmdb::NostrLmdb;
-use nostr_sdk::prelude::{EventId, PublicKey, RelayUrl};
+use nostr_sdk::prelude::{EventId, PublicKey, RelayUrl, Url};
 
 use crate::allowlist::Allowlist;
 use crate::cases::Cases;
@@ -36,6 +37,7 @@ use crate::exclusions::Exclusions;
 use crate::follows::Follows;
 use crate::journal::Journal;
 use crate::lists::{Lists, Rules};
+use crate::provider::Provider;
 use crate::reporters::Reporters;
 use crate::stats::Stats;
 
@@ -105,11 +107,20 @@ enum Command {
         out: PathBuf,
     },
     /// Serve the profiles, the relay lists and the reports as a read-only Nostr relay, with
-    /// search
+    /// search, and sign trusted assertions (NIP-85) about the keys that a client names
     Relay {
         /// Where to listen. A web server in front of it takes care of TLS
         #[arg(long, default_value = "127.0.0.1:7777")]
         listen: SocketAddr,
+
+        /// File that holds the secret key, nsec or hex, that signs the assertions. Without it,
+        /// the relay signs none
+        #[arg(long, default_value = "provider.key")]
+        key: PathBuf,
+
+        /// Address of the website, for the profile of that key
+        #[arg(long)]
+        website: Option<Url>,
     },
 }
 
@@ -169,7 +180,14 @@ async fn main() -> Result<()> {
             let stats = Stats::new(&db, &listed.keys, &Checks::load(&cli.db)?).await?;
             site::write(&db, &lists, &cases, &stats, &out).await
         }
-        Command::Relay { listen } => relay::run(db, &cli.db, listen).await,
+        Command::Relay {
+            listen,
+            key,
+            website,
+        } => {
+            let provider = Provider::load(&key, website)?;
+            relay::run(db, &cli.db, listen, provider).await
+        }
     }
 }
 
