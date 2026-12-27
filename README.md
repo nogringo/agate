@@ -185,10 +185,10 @@ A key that is not on the relay is unknown, so an app has to keep another source 
 
 ## Assertions
 
-The relay is also a provider of trusted assertions (NIP-85). An app names a key in `#d`, and the relay signs what the lists say about it (`kind:30382`):
+The relay is also a provider of trusted assertions (NIP-85). An app names a key in `#d`, and the relay signs what the lists say about it (`kind:30382`). On `wss://agate.uid.ovh`, it signs with the key `cbaeebb44d67340fc17e20d275fe02ec8bc8cab0e9b880188c0f6425a25258d0`:
 
 ```json
-["REQ", "a", { "kinds": [30382], "authors": ["<key of the provider>"], "#d": ["<hex key>"] }]
+["REQ", "a", { "kinds": [30382], "authors": ["cbaeebb44d67340fc17e20d275fe02ec8bc8cab0e9b880188c0f6425a25258d0"], "#d": ["<hex key>"] }]
 ```
 
 | Tag | What it says |
@@ -203,21 +203,21 @@ Any other key gets no assertion: it is unknown, and unknown is not a no. That in
 
 Assertions are made on request and never stored, so a filter without `#d` brings back none. An assertion has the date when what it says last changed: asking twice gives the same event id, and an app that has it already can skip it. When a key becomes unknown, nothing replaces its last assertion, so an app should not keep one forever.
 
-To choose Agate, a user names its key and its relay in their `kind:10040`:
+To choose Agate, a user names this key and this relay in their `kind:10040`:
 
 ```json
 {
   "kind": 10040,
   "tags": [
-    ["30382:rank", "<key of the provider>", "wss://agate.uid.ovh"],
-    ["30382:followers", "<key of the provider>", "wss://agate.uid.ovh"],
-    ["30382:reports_cnt_recd", "<key of the provider>", "wss://agate.uid.ovh"]
+    ["30382:rank", "cbaeebb44d67340fc17e20d275fe02ec8bc8cab0e9b880188c0f6425a25258d0", "wss://agate.uid.ovh"],
+    ["30382:followers", "cbaeebb44d67340fc17e20d275fe02ec8bc8cab0e9b880188c0f6425a25258d0", "wss://agate.uid.ovh"],
+    ["30382:reports_cnt_recd", "cbaeebb44d67340fc17e20d275fe02ec8bc8cab0e9b880188c0f6425a25258d0", "wss://agate.uid.ovh"]
   ],
   "content": ""
 }
 ```
 
-The relay gives its key in its description (NIP-11) and in its log. It signs with the secret key, nsec or hex, that `provider.key` holds, or the file that `--key` gives, and without that file it signs nothing. `--website` puts the address of the website in the profile of the key, which the relay signs on request too.
+If you run Agate yourself, your relay has a key of its own, which it gives in its description (NIP-11) and in its log. It signs with the secret key, nsec or hex, that `provider.key` holds, or the file that `--key` gives, and without that file it signs nothing. `--website` puts the address of the website in the profile of the key, which the relay signs on request too.
 
 ```sh
 (umask 077; openssl rand -hex 32 > provider.key)
