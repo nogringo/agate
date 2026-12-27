@@ -731,19 +731,33 @@ const approval = (box) => (address) => {
   box.replaceChildren("Your signer asks you to approve on ", h("a", { href: address, target: "_blank", rel: "noopener" }, new URL(address).host), ".");
 };
 
+/** Waits for what `work` asks the signer, until the reader gives up. */
+function askSigner(status, work, asked = new AbortController()) {
+  const says = h("span", {}, "Waiting for your signer...");
+  const cancel = h("button", { class: "copy", type: "button" }, "Cancel");
+  cancel.addEventListener("click", () => asked.abort());
+  status.replaceChildren(says, " ", cancel);
+  return new Promise((resolve, reject) => {
+    asked.signal.addEventListener("abort", () => reject(new Error("Cancelled.")));
+    work(asked.signal, approval(says)).then(resolve, reject);
+  });
+}
+
 let invitation = null;
 
 function signIn() {
   const status = h("p", { class: "caption", role: "status" });
+  let last = null;
   const attempt = async (button, work) => {
+    last?.abort();
+    const asked = (last = new AbortController());
     button.disabled = true;
-    status.textContent = "Waiting for your signer...";
     try {
-      await work();
+      await askSigner(status, work, asked);
       invitation?.abort();
       signedInAgain();
     } catch (error) {
-      status.textContent = error?.message || String(error);
+      if (last === asked) status.textContent = error?.message || String(error);
       button.disabled = false;
     }
   };
@@ -763,14 +777,14 @@ function signIn() {
     const form = h("form", {}, address, connect);
     form.addEventListener("submit", (event) => {
       event.preventDefault();
-      attempt(connect, () => useBunker(address.value.trim(), approval(status)));
+      attempt(connect, (signal, onauth) => useBunker(address.value.trim(), signal, onauth));
     });
     const scan = h("div", { class: "scan" }, h("p", { class: "caption" }, "Preparing an address..."));
     panel.replaceChildren(scan, h("p", {}, "Or paste the address that your signer gives:"), form);
 
     const waiting = (invitation = new AbortController());
     try {
-      const { uri, qr, connected } = await invite(waiting.signal);
+      const { uri, qr, connected } = await invite(waiting.signal, approval(status));
       const copy = h("button", { class: "copy", type: "button" }, "Copy the address");
       copy.addEventListener("click", async () => {
         await navigator.clipboard.writeText(uri);
@@ -998,9 +1012,8 @@ function question(made, report, opinion, redraw) {
       const judged = draft.all ? [report, ...alike] : [report];
       const ids = judged.flatMap(({ events }) => events.map((event) => event.id));
       send.disabled = true;
-      status.textContent = "Waiting for your signer...";
       try {
-        const event = await sign(opinionOn(ids, stance, text, opinion?.at), approval(status));
+        const event = await askSigner(status, (_, onauth) => sign(opinionOn(ids, stance, text, opinion?.at), onauth));
         status.textContent = "Publishing...";
         await publish(event);
         for (const reported of ids) desk.mine.set(reported, { stance, text, at: event.created_at, proof: event.id });
